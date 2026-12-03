@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.3.3
+// @version      1.4.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -59,10 +59,45 @@
     }
 
     // ===================== 题目提取 =====================
+    // 新答题页（ucontent.unipus.cn）：选词填空 Banked cloze
+    // 结构：.question-abs-material-banked-cloze > .question-material-banked-cloze-reply（词库 .option）
+    //       + .question-material-banked-cloze-scoop（带空的短文）
+    function extractBankedCloze() {
+        const blocks = Array.from(document.querySelectorAll(
+            '.question-abs-material-banked-cloze, [class*="material-banked-cloze"]'));
+        const out = [];
+        blocks.forEach((b, i) => {
+            const bank = [];
+            b.querySelectorAll('.option-wrapper .option, .option').forEach(o => {
+                const t = (o.innerText || o.textContent || '').replace(/\s+/g, ' ').trim();
+                if (t && bank.indexOf(t) < 0) bank.push(t);
+            });
+            const scoops = Array.from(b.querySelectorAll('[class*="banked-cloze-scoop"], [class*="scoop"]'));
+            const text = scoops.map(x => (x.innerText || x.textContent || '').replace(/\s+/g, ' ').trim())
+                .filter(Boolean).join(' ');
+            const all = (b.innerText || '').split('\n').map(x => x.trim());
+            const dirLine = all.find(x => /^Directions?\s*[:：]/i.test(x)) || '';
+            if (!bank.length && !text) return;
+            out.push({
+                no: i + 1,
+                type: 'banked-cloze',
+                direction: dirLine,
+                stem: text || dirLine,
+                bank: bank,
+                opts: [],
+            });
+        });
+        return out;
+    }
+
     function extractQuestions() {
         // 新版 U校园：一个 .question-basic 是"整页容器"，里面可能有 10 道题共用；
         // 真正的"每题单元"是 .question-common-abs-reply（含自己的 .ques-title 和 .option-wrap）。
         // 旧版/单题页面则是 .question-basic 本身就是一题，作为回退。
+        // 优先：新答题页的选词填空（结构完全不同，没有 A/B/C 选项）
+        const bc = extractBankedCloze();
+        if (bc.length) return bc;
+
         let units = Array.from(document.querySelectorAll('.question-common-abs-reply'))
             .filter(u => u.querySelector('.ques-title') || u.querySelector('.option-wrap'));
         if (!units.length) units = Array.from(document.querySelectorAll('.question-basic'));
@@ -105,8 +140,14 @@
     function formatQuestions(list) {
         const lines = [];
         list.forEach(q => {
-            lines.push(q.no + '. ' + q.stem);
-            q.opts.forEach(o => lines.push('   ' + o.letter + '. ' + o.text));
+            if (q.type === 'banked-cloze') {
+                lines.push(q.no + '. 【选词填空】' + (q.direction || ''));
+                if (q.bank.length) lines.push('   词库：' + q.bank.join(' / '));
+                lines.push('   短文：' + q.stem);
+            } else {
+                lines.push(q.no + '. ' + q.stem);
+                q.opts.forEach(o => lines.push('   ' + o.letter + '. ' + o.text));
+            }
             lines.push('');
         });
         return lines.join('\n').trim();
@@ -676,7 +717,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.3.3');
+        log('U校园答题助手已启动 v1.4.0');
         buildUI();
     }
 
