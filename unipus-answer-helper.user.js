@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.3.2
+// @version      1.3.3
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -134,6 +134,24 @@
             n++;
         }
         if (!n) out.push('  （没有候选元素：可能是 iframe 内页面，或题目还没加载）');
+
+        // 追加：题目区域 HTML 片段（去脚本/样式/base64 图片，截断 240KB），便于精确定位新题型结构
+        out.push('');
+        out.push('--- 页面 HTML 片段（已去 script/style/内联图片，截断 240KB）---');
+        try {
+            const roots = ['#app', '#root', '.app', 'main', 'body'];
+            let root = null;
+            for (const sel of roots) { root = document.querySelector(sel); if (root) break; }
+            let html = root ? root.outerHTML : '';
+            html = html
+                .replace(/<script[\s\S]*?<\/script>/gi, '')
+                .replace(/<style[\s\S]*?<\/style>/gi, '')
+                .replace(/data:image\/[^"')]+/g, 'data:img')
+                .replace(/\s{2,}/g, ' ');
+            out.push(html.slice(0, 240000));
+        } catch (e) {
+            out.push('（导出 HTML 失败：' + e.message + '）');
+        }
         return out.join('\n');
     }
 
@@ -658,7 +676,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.3.2');
+        log('U校园答题助手已启动 v1.3.3');
         buildUI();
     }
 
