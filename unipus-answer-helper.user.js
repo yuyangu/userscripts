@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.0
+// @version      1.4.1
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -73,8 +73,28 @@
                 if (t && bank.indexOf(t) < 0) bank.push(t);
             });
             const scoops = Array.from(b.querySelectorAll('[class*="banked-cloze-scoop"], [class*="scoop"]'));
-            const text = scoops.map(x => (x.innerText || x.textContent || '').replace(/\s+/g, ' ').trim())
-                .filter(Boolean).join(' ');
+            const scoopText = (el) => {
+                // 克隆后把"空槽"元素替换成 ___，避免 innerText 里看不出空在哪
+                let t = '';
+                try {
+                    const c = el.cloneNode(true);
+                    c.querySelectorAll('input').forEach(i => {
+                        const span = document.createElement('span');
+                        span.textContent = '___';
+                        i.parentNode && i.parentNode.replaceChild(span, i);
+                    });
+                    c.querySelectorAll('*').forEach(n => {
+                        if (n.children.length === 0 && !(n.textContent || '').trim() && !n.querySelector('img,svg')) {
+                            n.textContent = '___';
+                        }
+                    });
+                    t = (c.innerText || c.textContent || '');
+                } catch (e) {
+                    t = (el.innerText || el.textContent || '');
+                }
+                return t.replace(/\s+/g, ' ').replace(/(_\s*){2,}/g, '___').trim();
+            };
+            const text = scoops.map(scoopText).filter(Boolean).join(' ');
             const all = (b.innerText || '').split('\n').map(x => x.trim());
             const dirLine = all.find(x => /^Directions?\s*[:：]/i.test(x)) || '';
             if (!bank.length && !text) return;
@@ -602,9 +622,18 @@
         btnExtract.addEventListener('click', () => {
             const list = extractQuestions();
             if (!list.length) {
-                const diag = downloadDiag();
-                elPreview.value = diag || diagnosePage();
-                elStatus.textContent = '未识别到题目，已自动下载诊断文件（unipus-diag-*.txt），发给我即可适配';
+                const diag = diagnosePage();
+                elPreview.value = diag;
+                downloadDiag();   // 同时下载一份文件，双保险
+                // 关键：writeText 不触发页面的 copy 监听，粘贴出来是明文（手动 Ctrl+C 会被加密成 unipus-content:）
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(diag).then(
+                        () => { elStatus.textContent = '未识别到题目：诊断已【明文】复制到剪贴板（直接粘给小布即可），同时已下载 txt'; },
+                        () => { elStatus.textContent = '未识别到题目：诊断已下载 unipus-diag-*.txt，发给我即可'; }
+                    );
+                } else {
+                    elStatus.textContent = '未识别到题目：诊断已下载 unipus-diag-*.txt，发给我即可';
+                }
                 return;
             }
             const text = formatQuestions(list);
@@ -717,7 +746,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.0');
+        log('U校园答题助手已启动 v1.4.1');
         buildUI();
     }
 
