@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.1
+// @version      1.4.2
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -63,46 +63,49 @@
     // 结构：.question-abs-material-banked-cloze > .question-material-banked-cloze-reply（词库 .option）
     //       + .question-material-banked-cloze-scoop（带空的短文）
     function extractBankedCloze() {
+        // 只匹配"题目根容器"，不要把 .xxx-reply / .xxx-scoop 子元素当成独立题目
         const blocks = Array.from(document.querySelectorAll(
-            '.question-abs-material-banked-cloze, [class*="material-banked-cloze"]'));
+            '.question-abs-material-banked-cloze, .question-abs-question[class*="banked-cloze"]'));
         const out = [];
         blocks.forEach((b, i) => {
+            // 词库：优先用可见的 .option-placeholder（.option 是 opacity:0 的拖拽源）
             const bank = [];
-            b.querySelectorAll('.option-wrapper .option, .option').forEach(o => {
-                const t = (o.innerText || o.textContent || '').replace(/\s+/g, ' ').trim();
+            b.querySelectorAll('.question-material-banked-cloze-reply .option-placeholder, .question-material-banked-cloze-reply .option').forEach(o => {
+                const t = (o.textContent || '').replace(/\s+/g, ' ').trim();
                 if (t && bank.indexOf(t) < 0) bank.push(t);
             });
-            const scoops = Array.from(b.querySelectorAll('[class*="banked-cloze-scoop"], [class*="scoop"]'));
-            const scoopText = (el) => {
-                // 克隆后把"空槽"元素替换成 ___，避免 innerText 里看不出空在哪
-                let t = '';
-                try {
-                    const c = el.cloneNode(true);
-                    c.querySelectorAll('input').forEach(i => {
-                        const span = document.createElement('span');
-                        span.textContent = '___';
-                        i.parentNode && i.parentNode.replaceChild(span, i);
+
+            // 短文：逐个 <p> 处理，把空槽（.fe-scoop）替换成 [n]（n = data-scoop-index + 1）
+            const scoop = b.querySelector('.question-material-banked-cloze-scoop') || b;
+            const box = scoop.querySelector('.component-htmlview') || scoop;
+            let lines = [];
+            const ps = Array.from(box.querySelectorAll('p'));
+            if (ps.length) {
+                lines = ps.map(pEl => {
+                    const c = pEl.cloneNode(true);
+                    c.querySelectorAll('.fe-scoop, [data-scoop-index]').forEach(scoopEl => {
+                        const idx = scoopEl.getAttribute('data-scoop-index');
+                        const mark = document.createElement('span');
+                        mark.textContent = '[' + (idx !== null && idx !== '' ? (Number(idx) + 1) : '空') + ']';
+                        if (scoopEl.parentNode) scoopEl.parentNode.replaceChild(mark, scoopEl);
                     });
-                    c.querySelectorAll('*').forEach(n => {
-                        if (n.children.length === 0 && !(n.textContent || '').trim() && !n.querySelector('img,svg')) {
-                            n.textContent = '___';
-                        }
-                    });
-                    t = (c.innerText || c.textContent || '');
-                } catch (e) {
-                    t = (el.innerText || el.textContent || '');
-                }
-                return t.replace(/\s+/g, ' ').replace(/(_\s*){2,}/g, '___').trim();
-            };
-            const text = scoops.map(scoopText).filter(Boolean).join(' ');
-            const all = (b.innerText || '').split('\n').map(x => x.trim());
-            const dirLine = all.find(x => /^Directions?\s*[:：]/i.test(x)) || '';
+                    return (c.textContent || '').replace(/\s+/g, ' ').trim();
+                }).filter(Boolean);
+            }
+            const text = lines.length
+                ? lines.join('\n')
+                : (box.textContent || '').replace(/\s+/g, ' ').trim();
+
+            // 说明（Directions）
+            const dirEl = b.querySelector('.abs-direction .content, .abs-direction');
+            const dirLine = dirEl ? (dirEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+
             if (!bank.length && !text) return;
             out.push({
                 no: i + 1,
                 type: 'banked-cloze',
                 direction: dirLine,
-                stem: text || dirLine,
+                stem: text,
                 bank: bank,
                 opts: [],
             });
@@ -163,7 +166,8 @@
             if (q.type === 'banked-cloze') {
                 lines.push(q.no + '. 【选词填空】' + (q.direction || ''));
                 if (q.bank.length) lines.push('   词库：' + q.bank.join(' / '));
-                lines.push('   短文：' + q.stem);
+                lines.push('   短文：');
+                (q.stem || '').split('\n').forEach(x => { if (x) lines.push('     ' + x); });
             } else {
                 lines.push(q.no + '. ' + q.stem);
                 q.opts.forEach(o => lines.push('   ' + o.letter + '. ' + o.text));
@@ -746,7 +750,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.1');
+        log('U校园答题助手已启动 v1.4.2');
         buildUI();
     }
 
