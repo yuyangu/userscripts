@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.3.1
+// @version      1.3.2
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -135,6 +135,26 @@
         }
         if (!n) out.push('  （没有候选元素：可能是 iframe 内页面，或题目还没加载）');
         return out.join('\n');
+    }
+
+    // 把诊断内容下载为 txt（该页面会加密剪贴板内容，复制会变成 unipus-content:...，走文件更稳）
+    function downloadDiag() {
+        try {
+            const text = diagnosePage();
+            const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+            const a = document.createElement('a');
+            const d = new Date();
+            const p2 = n => String(n).padStart(2, '0');
+            a.download = 'unipus-diag-' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate())
+                + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '.txt';
+            a.href = URL.createObjectURL(blob);
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { try { URL.revokeObjectURL(a.href); a.remove(); } catch (e) {} }, 3000);
+            return text;
+        } catch (e) {
+            return '';
+        }
     }
 
     // ===================== 答案解析 =====================
@@ -523,8 +543,9 @@
         btnExtract.addEventListener('click', () => {
             const list = extractQuestions();
             if (!list.length) {
-                elPreview.value = diagnosePage();
-                elStatus.textContent = '未识别到题目（已生成页面结构诊断，可复制发给小布适配）';
+                const diag = downloadDiag();
+                elPreview.value = diag || diagnosePage();
+                elStatus.textContent = '未识别到题目，已自动下载诊断文件（unipus-diag-*.txt），发给我即可适配';
                 return;
             }
             const text = formatQuestions(list);
@@ -603,6 +624,15 @@
         elPanel.appendChild(head);
         elPanel.appendChild(elStatus);
         elPanel.appendChild(btnExtract);
+        const btnDiag = document.createElement('button');
+        btnDiag.className = 'up-btn';
+        btnDiag.textContent = '导出页面诊断（.txt）';
+        btnDiag.title = '把页面结构导出成文件。该答题页会加密剪贴板内容，复制文本会变成 unipus-content:...，所以推荐用文件';
+        btnDiag.addEventListener('click', () => {
+            const t = downloadDiag();
+            elStatus.textContent = t ? '诊断已下载（unipus-diag-*.txt），发给小布即可' : '诊断生成失败';
+        });
+        elPanel.appendChild(btnDiag);
         elPanel.appendChild(elPreview);
         elPanel.appendChild(elAnswer);
         elPanel.appendChild(delayRow);
@@ -628,7 +658,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.3.1');
+        log('U校园答题助手已启动 v1.3.2');
         buildUI();
     }
 
