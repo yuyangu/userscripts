@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.4
+// @version      1.4.5
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -299,6 +299,16 @@
         document.querySelectorAll('iframe').forEach(f => {
             try { if (f.contentDocument) scan(f.contentDocument); } catch (e) {}   // 同源才可读
         });
+
+        // 兜底：从 Performance 资源记录里找音频请求（即使 DOM 上还没有 audio 元素，
+        // 只要该题加载过音频/播放过，浏览器就留下了请求记录）
+        try {
+            performance.getEntriesByType('resource').forEach(e => {
+                const n = e.name || '';
+                if (/\.(mp3|m4a|wav|aac|ogg)(\?|$)/i.test(n)) push(n);
+            });
+        } catch (e) {}
+
         return urls;
     }
 
@@ -819,7 +829,7 @@
         btnAudio.addEventListener('click', async () => {
             const urls = collectMediaUrls();
             if (!urls.length) {
-                elStatus.textContent = '未找到音频：请先播放一下听力题（或让音频加载出来）再点';
+                elStatus.textContent = '未找到音频：请在听力题页面停留几秒（或点一下播放），让音频请求发出来后再点';
                 return;
             }
             elPreview.value = urls.join('\n');
@@ -855,7 +865,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.4');
+        log('U校园答题助手已启动 v1.4.5');
         buildUI();
     }
 
