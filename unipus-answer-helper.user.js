@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.7.0
+// @version      1.8.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -175,10 +175,82 @@
         return out;
     }
 
+    // 词汇跟读题（question-vocabulary）：53 个单词，每个 slide 含单词 + 原声音频 + 释义
+    function extractVocabulary() {
+        const slides = Array.from(document.querySelectorAll('.swiper-vocabulary-slide'));
+        const out = [];
+        slides.forEach((sl, i) => {
+            const wEl = sl.querySelector('.vocWord') || sl.querySelector('.question-vocabulary-base');
+            const word = wEl ? (wEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            const a = sl.querySelector('audio');
+            let src = a ? (a.getAttribute('src') || a.src || '') : '';
+            src = src.replace(/&amp;/g, '&');
+            const introEl = sl.querySelector('.question-vocabulary-intro');
+            const intro = introEl ? (introEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            if (word || src) out.push({ i: i + 1, word: word, src: src, intro: intro });
+        });
+        // 兜底：只露出一个 slide 时，至少把当前词抓出来
+        if (!out.length) {
+            const wEl = document.querySelector('.vocWord');
+            const a = document.querySelector('.question-vocabulary audio');
+            if (wEl || a) {
+                out.push({
+                    i: 1,
+                    word: wEl ? (wEl.textContent || '').trim() : '',
+                    src: a ? (a.getAttribute('src') || '').replace(/&amp;/g, '&') : '',
+                    intro: ''
+                });
+            }
+        }
+        return out;
+    }
+
+    function formatVocabulary(list) {
+        const lines = ['【词汇跟读】共 ' + list.length + ' 个单词'];
+        list.forEach(it => {
+            lines.push(it.i + '. ' + it.word + (it.src ? '   [音频] ' + it.src : ''));
+            if (it.intro) lines.push('     ' + it.intro);
+        });
+        return lines.join('\n');
+    }
+
+    // 依次播放全部单词原声（听音跟读用）
+    let playingAll = false;
+    async function playAllVocabulary() {
+        if (playingAll) { playingAll = false; return; }
+        const list = extractVocabulary().filter(x => x.src);
+        if (!list.length) { elStatus.textContent = '没找到单词音频'; return; }
+        playingAll = true;
+        elStatus.textContent = '开始依次播放 ' + list.length + ' 个单词（再点一次停止）';
+        for (const it of list) {
+            if (!playingAll) break;
+            elStatus.textContent = '播放 ' + it.i + '/' + list.length + '：' + it.word;
+            await new Promise(res => {
+                try {
+                    const a = new Audio(it.src);
+                    a.onended = res;
+                    a.onerror = res;
+                    a.play().catch(res);
+                    setTimeout(res, 8000);   // 兜底，避免卡住
+                } catch (e) { res(); }
+            });
+            await new Promise(r => setTimeout(r, 500));
+        }
+        playingAll = false;
+        elStatus.textContent = '单词播放结束';
+    }
+
     function extractQuestions() {
         // 新版 U校园：一个 .question-basic 是"整页容器"，里面可能有 10 道题共用；
         // 真正的"每题单元"是 .question-common-abs-reply（含自己的 .ques-title 和 .option-wrap）。
         // 旧版/单题页面则是 .question-basic 本身就是一题，作为回退。
+        // 最高优先：词汇跟读题（question-vocabulary，53 词逐个评测）
+        const voc = extractVocabulary();
+        if (voc.length) return voc.map(v => ({
+            no: v.i, type: 'vocab', stem: v.word, word: v.word, src: v.src,
+            intro: v.intro, opts: []
+        }));
+
         // 优先：新答题页的选词填空（结构完全不同，没有 A/B/C 选项）
         const bc = extractBankedCloze();
         if (bc.length) return bc;
@@ -256,7 +328,10 @@
     function formatQuestions(list) {
         const lines = [];
         list.forEach(q => {
-            if (q.type === 'sequence') {
+            if (q.type === 'vocab') {
+                lines.push(q.no + '. ' + q.word + (q.src ? '   [音频] ' + q.src : ''));
+                if (q.intro) lines.push('     ' + q.intro);
+            } else if (q.type === 'sequence') {
                 lines.push(q.no + '. 【图片匹配题】' + (q.direction || ''));
                 (q.images || []).forEach(im => {
                     lines.push('   图片 ' + (im.no || '?') + '：' + im.src);
@@ -1414,7 +1489,24 @@
         // —— 按钮分组：高频在外，其余收进「更多工具」，避免面板过高 ——
         const moreBox = document.createElement('div');
         moreBox.className = 'up-more';
-        [btnDiag, btnAudio, btnNext, btnCache, btnIndex].forEach(b => moreBox.appendChild(b));
+        const btnVocab = document.createElement('button');
+        btnVocab.className = 'up-btn';
+        btnVocab.textContent = '提取单词+原声（跟读题）';
+        btnVocab.title = '把词汇跟读题的全部单词、释义、原声音频地址导出到预览框';
+        btnVocab.addEventListener('click', () => {
+            const list = extractVocabulary();
+            if (!list.length) { elStatus.textContent = '当前不是词汇跟读题（没找到单词列表）'; return; }
+            elPreview.value = formatVocabulary(list);
+            elStatus.textContent = '已提取 ' + list.length + ' 个单词（见预览框，可手动复制）';
+        });
+
+        const btnPlayVocab = document.createElement('button');
+        btnPlayVocab.className = 'up-btn';
+        btnPlayVocab.textContent = '依次播放全部单词原声';
+        btnPlayVocab.title = '按顺序播放每个单词的标准发音，方便跟读；再点一次停止';
+        btnPlayVocab.addEventListener('click', playAllVocabulary);
+
+        [btnVocab, btnPlayVocab, btnDiag, btnAudio, btnNext, btnCache, btnIndex].forEach(b => moreBox.appendChild(b));
 
         const btnMore = document.createElement('button');
         btnMore.className = 'up-btn';
@@ -1492,7 +1584,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.7.0');
+        log('U校园答题助手已启动 v1.8.0');
         buildUI();
     }
 
