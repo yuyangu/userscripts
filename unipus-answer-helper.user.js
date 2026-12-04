@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.5.1
+// @version      1.5.2
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -790,11 +790,18 @@
 #up-panel {
     position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
     width: 300px;
+    max-height: calc(100vh - 24px);
+    overflow-y: auto; overscroll-behavior: contain;
     background: rgba(22,24,26,0.96); color: #e8eaed; font-size: 12px;
     border-radius: 12px; border: 1px solid rgba(255,255,255,0.14);
     box-shadow: 0 8px 28px rgba(0,0,0,0.5);
     padding: 10px 12px 11px;
 }
+#up-panel::-webkit-scrollbar { width: 6px; }
+#up-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 3px; }
+#up-panel .up-nav-row { display: flex; gap: 6px; }
+#up-panel .up-nav-row .up-btn { margin-top: 6px; flex: 1; }
+#up-panel .up-more { display: none; }
 #up-panel .up-head { display: flex; justify-content: space-between; align-items: center; }
 #up-panel .up-title { font-weight: 600; font-size: 12.5px; color: #f1f3f4; }
 #up-panel .up-min { cursor: pointer; color: #9aa0a6; padding: 0 5px; font-weight: 700; line-height: 1; }
@@ -829,7 +836,7 @@
     font-family: "Consolas", "Microsoft YaHei", monospace;
 }
 #up-panel textarea:focus { border-color: rgba(79,142,247,0.6); }
-#up-panel .up-preview { height: 96px; overflow-y: auto; }
+#up-panel .up-preview { height: 70px; overflow-y: auto; }
 #up-panel .up-answer { height: 52px; }
 #up-panel .up-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0 0; color: #d6d9dc; }
 #up-panel .up-range { display: flex; align-items: center; gap: 3px; color: #cfd3d6; font-size: 11px; }
@@ -1078,7 +1085,6 @@
             const t = downloadDiag();
             elStatus.textContent = t ? '诊断已下载（unipus-diag-*.txt），发给小布即可' : '诊断生成失败';
         });
-        elPanel.appendChild(btnDiag);
 
         const btnAudio = document.createElement('button');
         btnAudio.className = 'up-btn';
@@ -1097,35 +1103,52 @@
                 + (r.fail.length ? ('，跨域失败 ' + r.fail.length + ' 个（已尝试新标签打开，可右键保存）') : '');
             r.fail.forEach(u => { try { window.open(u, '_blank'); } catch (e) {} });
         });
-        elPanel.appendChild(btnAudio);
 
         const btnNext = document.createElement('button');
         btnNext.className = 'up-btn up-green';
         btnNext.textContent = '下一题 ▶（按课程目录顺序）';
         btnNext.title = '按课程结构顺序跳到下一题，不用回目录再找；已是最后一题会提示';
         btnNext.addEventListener('click', gotoNextNode);
-        elPanel.appendChild(btnNext);
 
         const btnReq = document.createElement('button');
         btnReq.className = 'up-btn up-green';
         btnReq.textContent = '下一题（必修）★';
         btnReq.title = '严格跳到下一个"必修且未完成"的题目；需要先在课程目录页缓存一次必修清单';
         btnReq.addEventListener('click', gotoNextRequired);
-        elPanel.appendChild(btnReq);
 
         const btnCache = document.createElement('button');
         btnCache.className = 'up-btn';
         btnCache.textContent = '缓存必修清单（目录页用）';
         btnCache.title = '在课程目录页（资源详情）点一下，把必修项和完成状态记下来，供答题页跳转使用';
         btnCache.addEventListener('click', () => { if (!cacheRequiredMap(false)) elStatus.textContent = '当前页面没有课程目录（请在目录页点）'; });
-        elPanel.appendChild(btnCache);
 
         const btnIndex = document.createElement('button');
         btnIndex.className = 'up-btn';
         btnIndex.textContent = '返回课程目录';
         btnIndex.title = '回到资源详情页的教程目录，可重新选择必修任务';
         btnIndex.addEventListener('click', gotoCourseIndex);
-        elPanel.appendChild(btnIndex);
+        // —— 按钮分组：高频在外，其余收进「更多工具」，避免面板过高 ——
+        const moreBox = document.createElement('div');
+        moreBox.className = 'up-more';
+        [btnDiag, btnAudio, btnNext, btnCache, btnIndex].forEach(b => moreBox.appendChild(b));
+
+        const btnMore = document.createElement('button');
+        btnMore.className = 'up-btn';
+        btnMore.textContent = '更多工具 ▾';
+        btnMore.title = '页面诊断 / 下载听力音频 / 下一题(顺序) / 缓存必修清单 / 返回目录';
+        btnMore.addEventListener('click', () => {
+            const show = moreBox.style.display !== 'block';
+            moreBox.style.display = show ? 'block' : 'none';
+            btnMore.textContent = show ? '更多工具 ▴' : '更多工具 ▾';
+        });
+
+        const navRow = document.createElement('div');
+        navRow.className = 'up-nav-row';
+        navRow.appendChild(btnReq);
+        navRow.appendChild(btnMore);
+        elPanel.appendChild(navRow);
+        elPanel.appendChild(moreBox);
+
         elPanel.appendChild(elPreview);
         elPanel.appendChild(elAnswer);
         elPanel.appendChild(delayRow);
@@ -1156,7 +1179,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.5.1');
+        log('U校园答题助手已启动 v1.5.2');
         buildUI();
     }
 
