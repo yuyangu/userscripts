@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.5.2
+// @version      1.5.3
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -420,7 +420,8 @@
             const tipEl = el.querySelector('[class*="nodePassStateTip"]');
             const tip = tipEl ? (tipEl.textContent || '').trim() : '';
             const done = /已完成|已通过/.test(tip) || /225,\s*250,\s*240/.test(bg);
-            items.push({ i: i, name: name, required: required, done: done });
+            const isCurrent = !!el.querySelector('[class*="nextStudy"]');   // "继续学习"标记 = 上次位置
+            items.push({ i: i, name: name, required: required, done: done, isCurrent: isCurrent });
         });
         return items;
     }
@@ -441,6 +442,79 @@
             log('已缓存必修清单', rid, items.length, '项');
             return true;
         } catch (e) { return false; }
+    }
+
+    // 答题页 URL 模板（目录页直接进答题页需要 cid/theme/aitutorialId 等参数，自己拼不出来）
+    const PAGE_TPL_KEY = 'unipus_page_tpl';
+    function savePageTemplate() {
+        try {
+            const cur = parseCourseHash();
+            if (!cur) return;
+            localStorage.setItem(PAGE_TPL_KEY, JSON.stringify({
+                base: location.origin + location.pathname + location.search,
+                courseId: cur.courseId,
+                at: Date.now()
+            }));
+        } catch (e) {}
+    }
+    function readPageTemplate() {
+        try { return JSON.parse(localStorage.getItem(PAGE_TPL_KEY) || 'null'); } catch (e) { return null; }
+    }
+
+    // 目录页：直接进入「下一个必修且未完成」的题目（不需要先进答题页）
+    async function enterNextRequired() {
+        if (nextPending) return;
+        const items = scanIndexItems();
+        if (!items.length) {
+            elStatus.textContent = '没扫描到课程目录（请确认已展开 Unit 列表）';
+            return;
+        }
+        // 目标：从"继续学习"那项之后找第一个必修未完成；没有当前项则找第一个必修未完成
+        const curIdx = items.findIndex(x => x.isCurrent);
+        const tail = items.slice(curIdx >= 0 ? curIdx + 1 : 0);
+        const cand = tail.find(x => x.required && !x.done) || items.find(x => x.required && !x.done);
+        if (!cand) {
+            elStatus.textContent = '没有未完成的必修了 🎉';
+            return;
+        }
+        const tpl = readPageTemplate();
+        if (!tpl || !tpl.base || !tpl.courseId) {
+            elStatus.textContent = '缺少答题页信息：请先手动进入任意一道题一次（脚本会自动记录），再回来点';
+            return;
+        }
+        nextPending = true;
+        elStatus.textContent = '正在定位「' + cand.name + '」…';
+        try {
+            const course = await fetchCourseTree(tpl.courseId);
+            if (!course) {
+                elStatus.textContent = '获取课程结构失败，请刷新目录页重试';
+                return;
+            }
+            const tree = flattenNodes(course);
+            let ti = 0, target = null;
+            items.forEach(it => {
+                for (let j = ti; j < tree.length; j++) {
+                    if (tree[j].name === it.name) {
+                        if (it === cand) target = tree[j];
+                        ti = j + 1;
+                        return;
+                    }
+                }
+            });
+            if (!target) {
+                elStatus.textContent = '在课程结构里没找到「' + cand.name + '」，可手动点该任务';
+                return;
+            }
+            const hash = '#/' + tpl.courseId + '/courseware/' + target.unit + '/' +
+                target.section + '/' + target.node + '/' + target.group;
+            elStatus.textContent = '进入必修：' + cand.name + '…';
+            log('进入必修 →', cand.name, target.node);
+            location.href = tpl.base + hash;
+        } catch (e) {
+            elStatus.textContent = '跳转失败：' + e.message;
+        } finally {
+            nextPending = false;
+        }
     }
 
     // 答题页：按"必修 + 未完成"精确跳到下一题
@@ -1110,11 +1184,14 @@
         btnNext.title = '按课程结构顺序跳到下一题，不用回目录再找；已是最后一题会提示';
         btnNext.addEventListener('click', gotoNextNode);
 
+        const onIndexPage = /resource-detail/i.test(location.pathname);
         const btnReq = document.createElement('button');
         btnReq.className = 'up-btn up-green';
-        btnReq.textContent = '下一题（必修）★';
-        btnReq.title = '严格跳到下一个"必修且未完成"的题目；需要先在课程目录页缓存一次必修清单';
-        btnReq.addEventListener('click', gotoNextRequired);
+        btnReq.textContent = onIndexPage ? '进入必修题目 ★' : '下一题（必修）★';
+        btnReq.title = onIndexPage
+            ? '在课程目录里直接进入下一个"必修且未完成"的题目，不用先进答题页'
+            : '严格跳到下一个"必修且未完成"的题目；需要先在课程目录页缓存一次必修清单';
+        btnReq.addEventListener('click', onIndexPage ? enterNextRequired : gotoNextRequired);
 
         const btnCache = document.createElement('button');
         btnCache.className = 'up-btn';
@@ -1172,14 +1249,16 @@
         refreshStatus();
         setInterval(refreshStatus, 2000);
 
-        // 在课程目录页自动缓存必修清单
-        if (/resource-detail/i.test(location.pathname)) {
+        // 在课程目录页自动缓存必修清单；在答题页记录 URL 模板（供目录页直接进入题目）
+        if (onIndexPage) {
             setTimeout(() => cacheRequiredMap(true), 1500);
+        } else {
+            savePageTemplate();
         }
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.5.2');
+        log('U校园答题助手已启动 v1.5.3');
         buildUI();
     }
 
