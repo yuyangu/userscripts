@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.5.4
+// @version      1.5.5
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -144,6 +144,36 @@
         return out;
     }
 
+    // 图片匹配题（question-sequence）：.sortable-list-question-no（题号+图片）与
+    // .sequence-reply-view-item-text（A. 标题）在 .sortable-list-wrapper 里交替排列
+    function extractSequence() {
+        const blocks = Array.from(document.querySelectorAll('.question-sequence'));
+        const out = [];
+        blocks.forEach((b, i) => {
+            const dirEl = b.querySelector('.abs-direction .content') || b.querySelector('.abs-direction');
+            const dir = dirEl ? (dirEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            const wrap = b.querySelector('[class*="sortable-list-wrapper"]') || b;
+            const images = [], titles = [];
+            let curNo = '', curImg = '';
+            Array.from(wrap.children).forEach(ch => {
+                const cls = (ch.className && ch.className.toString ? ch.className.toString() : '');
+                if (/sortable-list-question-no/.test(cls)) {
+                    curNo = (ch.textContent || '').replace(/\s+/g, ' ').trim().replace(/[^\d]/g, '');
+                    const img = ch.querySelector('img');
+                    curImg = img ? (img.getAttribute('src') || img.src || '') : '';
+                } else if (/sequence-reply-view-item-text/.test(cls)) {
+                    const txt = (ch.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (curImg) images.push({ no: curNo, src: curImg });
+                    if (txt) titles.push(txt);
+                    curNo = ''; curImg = '';
+                }
+            });
+            if (!images.length && !titles.length) return;
+            out.push({ no: i + 1, type: 'sequence', direction: dir, images: images, titles: titles, opts: [] });
+        });
+        return out;
+    }
+
     function extractQuestions() {
         // 新版 U校园：一个 .question-basic 是"整页容器"，里面可能有 10 道题共用；
         // 真正的"每题单元"是 .question-common-abs-reply（含自己的 .ques-title 和 .option-wrap）。
@@ -151,6 +181,10 @@
         // 优先：新答题页的选词填空（结构完全不同，没有 A/B/C 选项）
         const bc = extractBankedCloze();
         if (bc.length) return bc;
+
+        // 其次：图片匹配题（question-sequence）
+        const seq = extractSequence();
+        if (seq.length) return seq;
 
         let units = Array.from(document.querySelectorAll('.question-common-abs-reply'))
             .filter(u => u.querySelector('.ques-title') || u.querySelector('.option-wrap'));
@@ -221,7 +255,15 @@
     function formatQuestions(list) {
         const lines = [];
         list.forEach(q => {
-            if (q.type === 'banked-cloze') {
+            if (q.type === 'sequence') {
+                lines.push(q.no + '. 【图片匹配题】' + (q.direction || ''));
+                (q.images || []).forEach(im => {
+                    lines.push('   图片 ' + (im.no || '?') + '：' + im.src);
+                });
+                if (q.titles && q.titles.length) {
+                    lines.push('   标题选项：' + q.titles.join(' / '));
+                }
+            } else if (q.type === 'banked-cloze') {
                 lines.push(q.no + '. 【选词填空】' + (q.direction || ''));
                 if (q.bank.length) lines.push('   词库：' + q.bank.join(' / '));
                 lines.push('   短文：');
@@ -1332,7 +1374,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.5.4');
+        log('U校园答题助手已启动 v1.5.5');
         buildUI();
     }
 
