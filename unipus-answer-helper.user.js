@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.6
+// @version      1.4.7
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -158,15 +158,38 @@
 
         const clean = t => (t || '').replace(/\s+/g, ' ').trim();
         const list = [];
+        let audioAttached = false;   // 音频/说明只在第一道小题附一次，避免重复
         units.forEach(u => {
             // 题干：优先 <p>，否则整个 .ques-title；去掉开头的题号（"1." "1、"）
             const stemEl = u.querySelector('.ques-title p') || u.querySelector('.ques-title');
             let stem = clean(stemEl && (stemEl.innerText || stemEl.textContent));
             stem = stem.replace(/^\d+\s*[.、)．]\s*/, '');
-            // 题干可能是图片/音频（听力题），innerText 为空 → 标注而不是丢弃
+            // 题干为空（听力题：题目内容在音频里）→ 标注题型，并附上音频地址与 Directions
             if (!stem) {
                 const hasMedia = u.querySelector('.ques-title img, .ques-title audio, .ques-title video');
-                stem = hasMedia ? '（题干为图片/音频）' : '';
+                const root = u.closest('.question-basic, .question-abs-question, .question-wrap') || u;
+                if (!audioAttached) {
+                    const dirEl = root.querySelector('.abs-direction .content, .abs-direction');
+                    const dir = dirEl ? clean(dirEl.textContent) : '';
+                    let src = '';
+                    const aEl = root.querySelector('audio') || root.querySelector('.question-audio audio');
+                    if (aEl) src = aEl.currentSrc || aEl.getAttribute('src') || aEl.src || '';
+                    if (!src) {
+                        const ms = collectMediaUrls();
+                        if (ms.length) src = ms[0];
+                    }
+                    const parts = ['（听力题：题目内容为音频）'];
+                    if (dir) parts.push('[说明] ' + dir);
+                    if (src) {
+                        const nm = guessMediaName(src, 0, 'mp3');
+                        parts.push('[音频] ' + nm);
+                        parts.push('[音频地址] ' + src);
+                    }
+                    stem = parts.join(' ');
+                    audioAttached = true;
+                } else {
+                    stem = hasMedia ? '（图片题干）' : '（听力题·接上题音频）';
+                }
             }
 
             const opts = [];
@@ -213,9 +236,9 @@
     }
 
     // 识别失败时，输出页面结构诊断（方便定位新题型的选择器）
-    function diagnosePage() {
+    function diagnosePage(title) {
         const out = [];
-        out.push('未识别到题目，以下是页面结构诊断（请把这段发给小布）');
+        out.push(title || '页面结构诊断（请把这段发给小布）');
         out.push('URL: ' + location.href);
         const sel = '[class*="question"],[class*="ques"],[class*="stem"],[class*="option"],[class*="answer"],[class*="choice"]';
         let cands = [];
@@ -258,7 +281,7 @@
     // 把诊断内容下载为 txt（该页面会加密剪贴板内容，复制会变成 unipus-content:...，走文件更稳）
     function downloadDiag() {
         try {
-            const text = diagnosePage();
+            const text = diagnosePage('页面结构诊断（导出按钮生成；请把这段发给小布）');
             const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
             const a = document.createElement('a');
             const d = new Date();
@@ -738,7 +761,7 @@
         btnExtract.addEventListener('click', () => {
             const list = extractQuestions();
             if (!list.length) {
-                const diag = diagnosePage();
+                const diag = diagnosePage('未识别到题目，以下是页面结构诊断（请把这段发给小布）');
                 elPreview.value = diag;
                 downloadDiag();   // 同时下载一份文件，双保险
                 // 关键：writeText 不触发页面的 copy 监听，粘贴出来是明文（手动 Ctrl+C 会被加密成 unipus-content:）
@@ -881,7 +904,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.6');
+        log('U校园答题助手已启动 v1.4.7');
         buildUI();
     }
 
