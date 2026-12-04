@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.5.5
+// @version      1.6.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -21,6 +21,7 @@
         FILL_DELAY_MIN: 10,  // 填写间隔下限（秒）
         FILL_DELAY_MAX: 20,  // 填写间隔上限（秒）—— 0~0 表示立即全部填入
         AUTO_SUBMIT: false,  // 全部填完后自动点「提交」（含确认弹窗）
+        AUTO_COPY_REQ: false, // 识别为必修题时自动提取并复制题目（默认关）
     };
     const STORAGE_KEY = 'unipus_helper_settings_v2';
     const settings = Object.assign({}, DEFAULTS);
@@ -1059,6 +1060,42 @@
         if (elPill) elPill.style.display = open ? 'none' : 'flex';
     }
 
+    // ===== 必修判定 + 自动复制 =====
+    // 页面进题时会弹「本单元学习时间 / 是否必修：必修」的系统提示，直接读它最准
+    function detectRequired() {
+        const el = document.querySelector('[class*="system-info-cloud"]');
+        if (el) {
+            const txt = (el.textContent || '').replace(/\s+/g, ' ');
+            if (/是否必修\s*[：:]\s*必修/.test(txt)) return true;
+            if (/是否必修\s*[：:]\s*(选修|非必修)/.test(txt)) return false;
+        }
+        return null;   // 未知
+    }
+
+    let lastAutoCopyKey = '';
+    async function autoCopyIfRequired() {
+        if (!settings.AUTO_COPY_REQ) return;
+        const cur = parseCourseHash();
+        const key = cur ? cur.node : location.href;
+        if (key === lastAutoCopyKey) return;
+        const required = detectRequired();
+        if (required !== true) return;
+        const list = extractQuestions();
+        if (!list.length) return;              // 题目还没渲染，下次再试
+        const text = formatQuestions(list);
+        if (!text) return;
+        try {
+            await navigator.clipboard.writeText(text);
+            lastAutoCopyKey = key;
+            if (elStatus) elStatus.textContent = '必修题：题目已自动复制（' + list.length + ' 题）';
+            log('自动复制必修题目', list.length, '题');
+        } catch (e) {
+            lastAutoCopyKey = key;
+            if (elPreview) elPreview.value = text;
+            if (elStatus) elStatus.textContent = '自动复制失败（剪贴板权限），题目已填入预览框';
+        }
+    }
+
     function refreshStatus() {
         if (!elStatus || isFilling()) return;
         const n = extractQuestions().length;
@@ -1342,8 +1379,33 @@
 
         elPanel.appendChild(elPreview);
         elPanel.appendChild(elAnswer);
+        // 自动复制（必修题）
+        const copyRow = document.createElement('div');
+        copyRow.className = 'up-row';
+        const copyLabel = document.createElement('span');
+        copyLabel.textContent = '自动复制必修复';
+        copyLabel.title = '进题时若页面提示"是否必修：必修"，自动提取题目并复制到剪贴板（默认关）';
+        const copySwitch = document.createElement('label');
+        copySwitch.className = 'up-switch';
+        const copyCb = document.createElement('input');
+        copyCb.type = 'checkbox';
+        copyCb.checked = !!settings.AUTO_COPY_REQ;
+        copyCb.addEventListener('change', () => {
+            settings.AUTO_COPY_REQ = copyCb.checked;
+            saveSettings();
+            lastAutoCopyKey = '';   // 重新开启时允许对当前题再复制一次
+            if (copyCb.checked) autoCopyIfRequired();
+        });
+        const copyTrack = document.createElement('span');
+        copyTrack.className = 'up-track';
+        copySwitch.appendChild(copyCb);
+        copySwitch.appendChild(copyTrack);
+        copyRow.appendChild(copyLabel);
+        copyRow.appendChild(copySwitch);
+
         elPanel.appendChild(delayRow);
         elPanel.appendChild(submitRow);
+        elPanel.appendChild(copyRow);
         elPanel.appendChild(elFillBtn);
         elPanel.appendChild(elResult);
         elPanel.appendChild(foot);
@@ -1361,7 +1423,7 @@
         updateFillButton();
 
         refreshStatus();
-        setInterval(refreshStatus, 2000);
+        setInterval(() => { refreshStatus(); autoCopyIfRequired(); }, 2000);
 
         // 在课程目录页自动缓存必修清单；在答题页记录 URL 模板（供目录页直接进入题目）
         if (onIndexPage) {
@@ -1374,7 +1436,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.5.5');
+        log('U校园答题助手已启动 v1.6.0');
         buildUI();
     }
 
