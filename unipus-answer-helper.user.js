@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.6.1
+// @version      1.6.2
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -1109,7 +1109,7 @@
         try {
             await navigator.clipboard.writeText(text);
             lastAutoCopyKey = key;
-            if (elStatus) elStatus.textContent = '必修题：题目已自动复制（' + list.length + ' 题）';
+            if (elStatus) elStatus.textContent = '必修题：题目已自动复制到剪贴板（' + list.length + ' 题）';
             log('自动复制必修题目', list.length, '题');
         } catch (e) {
             lastAutoCopyKey = key;
@@ -1406,8 +1406,8 @@
         const copyRow = document.createElement('div');
         copyRow.className = 'up-row';
         const copyLabel = document.createElement('span');
-        copyLabel.textContent = '自动复制必修复';
-        copyLabel.title = '进题时若页面提示"是否必修：必修"，自动提取题目并复制到剪贴板（默认关）';
+        copyLabel.textContent = '自动复制必修题目';
+        copyLabel.title = '进到必修题时，自动提取题目并复制到剪贴板（默认关）';
         const copySwitch = document.createElement('label');
         copySwitch.className = 'up-switch';
         const copyCb = document.createElement('input');
@@ -1459,7 +1459,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.6.1');
+        log('U校园答题助手已启动 v1.6.2');
         buildUI();
     }
 
