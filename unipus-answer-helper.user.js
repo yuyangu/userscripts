@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.3
+// @version      1.4.4
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -113,6 +113,37 @@
         return out;
     }
 
+    // 新答题页的"选择题/材料题"兜底（类名来自 question-pc.css）：
+    //   .question-common-abs-choice / .question-common-abs-material
+    //   → .ques-title（题干）+ .option-wrap > .option > .caption/.content（选项）
+    function extractGenericChoice() {
+        const blocks = Array.from(document.querySelectorAll(
+            '.question-common-abs-choice, .question-common-abs-material'));
+        const out = [];
+        blocks.forEach((b) => {
+            const stemEl = b.querySelector('.ques-title, .question-title, [class*="ques-title"], [class*="stem"]');
+            let stem = stemEl ? (stemEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+            stem = stem.replace(/^\d+\s*[.、)．]\s*/, '');
+            const opts = [];
+            b.querySelectorAll('.option-wrap .option, .option-wrapper .option').forEach(op => {
+                const cap = op.querySelector('.caption');
+                const content = op.querySelector('.content, .option-content');
+                let letter = cap ? (cap.textContent || '').replace(/[^A-Za-z]/g, '').toUpperCase() : '';
+                let text = (content ? content.textContent : op.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!letter && /^[A-Da-d]$/.test(text.slice(0, 1))) {
+                    letter = text.slice(0, 1).toUpperCase();
+                    text = text.slice(1).replace(/^[.、)．\s]+/, '').trim();
+                }
+                if (letter || text) opts.push({ letter: letter || String.fromCharCode(65 + opts.length), text: text, el: op });
+            });
+            if (!stem && !opts.length) return;
+            const numEl = b.querySelector('.question-number');
+            const noFromDom = numEl ? parseInt((numEl.textContent || '').replace(/\D/g, ''), 10) : 0;
+            out.push({ no: noFromDom || (out.length + 1), stem: stem || '（无题干）', opts: opts });
+        });
+        return out;
+    }
+
     function extractQuestions() {
         // 新版 U校园：一个 .question-basic 是"整页容器"，里面可能有 10 道题共用；
         // 真正的"每题单元"是 .question-common-abs-reply（含自己的 .ques-title 和 .option-wrap）。
@@ -157,6 +188,10 @@
             const noFromDom = numEl ? parseInt(clean(numEl.innerText || numEl.textContent).replace(/\D/g, ''), 10) : 0;
             list.push({ no: noFromDom || (list.length + 1), stem: stem || '（无题干）', opts });
         });
+        if (!list.length) {
+            const gc = extractGenericChoice();   // 新答题页：选择题/材料题
+            if (gc.length) return gc;
+        }
         return list;
     }
 
@@ -820,7 +855,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.3');
+        log('U校园答题助手已启动 v1.4.4');
         buildUI();
     }
 
