@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.2
+// @version      1.4.3
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -238,6 +238,57 @@
         } catch (e) {
             return '';
         }
+    }
+
+    // ===================== 听力音频提取 =====================
+    // 音频 URL 不在课程结构接口里，而是播放器渲染后挂在 <audio>/<video> 的 src 上，
+    // 因此直接从 DOM（含同源 iframe）收集，再逐个下载。
+    function collectMediaUrls() {
+        const urls = [];
+        const push = (u) => {
+            if (!u) return;
+            u = String(u).trim();
+            if (!/^https?:|^\/\//.test(u)) return;
+            if (urls.indexOf(u) < 0) urls.push(u);
+        };
+        const scan = (root) => {
+            root.querySelectorAll('audio, video').forEach(el => {
+                push(el.currentSrc || el.getAttribute('src') || '');
+                el.querySelectorAll('source').forEach(sc => push(sc.getAttribute('src') || sc.src || ''));
+            });
+            root.querySelectorAll('a[href]').forEach(a => {
+                if (/\.(mp3|m4a|wav|aac|ogg)(\?|$)/i.test(a.href)) push(a.href);
+            });
+        };
+        try { scan(document); } catch (e) {}
+        document.querySelectorAll('iframe').forEach(f => {
+            try { if (f.contentDocument) scan(f.contentDocument); } catch (e) {}   // 同源才可读
+        });
+        return urls;
+    }
+
+    async function downloadMedia(urls) {
+        let ok = 0, fail = [];
+        for (let i = 0; i < urls.length; i++) {
+            const u = urls[i];
+            const ext = (u.match(/\.(mp3|m4a|wav|aac|ogg)(\?|$)/i) || [, 'mp3'])[1].toLowerCase();
+            try {
+                const resp = await fetch(u, { credentials: 'include' });
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                const blob = await resp.blob();
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'unipus-audio-' + (i + 1) + '.' + ext;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => { try { URL.revokeObjectURL(a.href); a.remove(); } catch (e) {} }, 3000);
+                ok++;
+                await new Promise(r => setTimeout(r, 400));   // 间隔，避免一次性触发太多下载
+            } catch (e) {
+                fail.push(u);
+            }
+        }
+        return { ok: ok, fail: fail };
     }
 
     // ===================== 答案解析 =====================
@@ -725,6 +776,25 @@
             elStatus.textContent = t ? '诊断已下载（unipus-diag-*.txt），发给小布即可' : '诊断生成失败';
         });
         elPanel.appendChild(btnDiag);
+
+        const btnAudio = document.createElement('button');
+        btnAudio.className = 'up-btn';
+        btnAudio.textContent = '提取并下载听力音频';
+        btnAudio.title = '从页面播放器（含同源 iframe）读取音频地址并下载；跨域失败时会逐个打开链接，右键保存';
+        btnAudio.addEventListener('click', async () => {
+            const urls = collectMediaUrls();
+            if (!urls.length) {
+                elStatus.textContent = '未找到音频：请先播放一下听力题（或让音频加载出来）再点';
+                return;
+            }
+            elPreview.value = urls.join('\n');
+            elStatus.textContent = '找到 ' + urls.length + ' 个音频，开始下载…';
+            const r = await downloadMedia(urls);
+            elStatus.textContent = '下载完成 ' + r.ok + ' 个'
+                + (r.fail.length ? ('，跨域失败 ' + r.fail.length + ' 个（已尝试新标签打开，可右键保存）') : '');
+            r.fail.forEach(u => { try { window.open(u, '_blank'); } catch (e) {} });
+        });
+        elPanel.appendChild(btnAudio);
         elPanel.appendChild(elPreview);
         elPanel.appendChild(elAnswer);
         elPanel.appendChild(delayRow);
@@ -750,7 +820,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.2');
+        log('U校园答题助手已启动 v1.4.3');
         buildUI();
     }
 
