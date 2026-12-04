@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.6.0
+// @version      1.6.1
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -1062,18 +1062,40 @@
 
     // ===== 必修判定 + 自动复制 =====
     // 页面进题时会弹「本单元学习时间 / 是否必修：必修」的系统提示，直接读它最准
+    const reqVerdict = {};   // nodeId -> true/false，避免弹窗被点掉后判断失效
+    function currentNodeName() {
+        const els = Array.from(document.querySelectorAll('.pc-break-crumb-text, .pc-break-crumb-link'));
+        const names = els.map(e => (e.textContent || '').trim()).filter(Boolean);
+        return names.length ? names[names.length - 1] : '';
+    }
     function detectRequired() {
+        const cur = parseCourseHash();
+        const key = cur ? cur.node : '';
+        if (key && key in reqVerdict) return reqVerdict[key];
+        // ① 系统提示弹窗（最准）
         const el = document.querySelector('[class*="system-info-cloud"]');
         if (el) {
             const txt = (el.textContent || '').replace(/\s+/g, ' ');
-            if (/是否必修\s*[：:]\s*必修/.test(txt)) return true;
-            if (/是否必修\s*[：:]\s*(选修|非必修)/.test(txt)) return false;
+            if (/是否必修\s*[：:]\s*必修/.test(txt)) { if (key) reqVerdict[key] = true; return true; }
+            if (/是否必修\s*[：:]\s*(选修|非必修)/.test(txt)) { if (key) reqVerdict[key] = false; return false; }
         }
+        // ② 目录页缓存清单（按面包屑最后一级=当前节点名匹配）
+        try {
+            const rid = getRidForAnswer();
+            const map = JSON.parse(localStorage.getItem(REQ_MAP_KEY) || '{}');
+            const rec = rid ? map[rid] : null;
+            const nm = currentNodeName();
+            if (rec && rec.items && nm) {
+                const hit = rec.items.filter(x => x.name === nm)[0];
+                if (hit) { if (key) reqVerdict[key] = hit.required; return hit.required; }
+            }
+        } catch (e) {}
         return null;   // 未知
     }
 
     let lastAutoCopyKey = '';
     async function autoCopyIfRequired() {
+        try {
         if (!settings.AUTO_COPY_REQ) return;
         const cur = parseCourseHash();
         const key = cur ? cur.node : location.href;
@@ -1094,6 +1116,7 @@
             if (elPreview) elPreview.value = text;
             if (elStatus) elStatus.textContent = '自动复制失败（剪贴板权限），题目已填入预览框';
         }
+        } catch (e) { log('自动复制异常', e && e.message); }
     }
 
     function refreshStatus() {
@@ -1436,7 +1459,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.6.0');
+        log('U校园答题助手已启动 v1.6.1');
         buildUI();
     }
 
