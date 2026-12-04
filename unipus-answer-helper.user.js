@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.5
+// @version      1.4.6
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -312,6 +312,22 @@
         return urls;
     }
 
+    function guessMediaName(u, idx, ext) {
+        try {
+            const frag = (String(u).split('#')[1] || '');
+            if (frag) {
+                const q = new URLSearchParams(frag);
+                const nm = q.get('name');
+                if (nm) {
+                    let name = decodeURIComponent(nm).replace(/[\\/:*?"<>|]/g, '_').trim();
+                    if (!/\.[a-z0-9]{2,5}$/i.test(name)) name += '.' + ext;
+                    return name;
+                }
+            }
+        } catch (e) {}
+        return 'unipus-audio-' + (idx + 1) + '.' + ext;
+    }
+
     async function downloadMedia(urls) {
         let ok = 0, fail = [];
         for (let i = 0; i < urls.length; i++) {
@@ -323,7 +339,7 @@
                 const blob = await resp.blob();
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
-                a.download = 'unipus-audio-' + (i + 1) + '.' + ext;
+                a.download = guessMediaName(u, i, ext);
                 document.body.appendChild(a);
                 a.click();
                 setTimeout(() => { try { URL.revokeObjectURL(a.href); a.remove(); } catch (e) {} }, 3000);
@@ -865,7 +881,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.5');
+        log('U校园答题助手已启动 v1.4.6');
         buildUI();
     }
 
