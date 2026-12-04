@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.5.3
+// @version      1.5.4
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -444,6 +444,36 @@
         } catch (e) { return false; }
     }
 
+    // ===== 跨域传递：uai.unipus.cn（目录）与 ucontent.unipus.cn（答题）是不同源，localStorage 不互通，
+    // 所以必修清单 / URL 模板都通过跳转链接的 query 参数传递 =====
+    function b64e(str) {
+        try { return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+        catch (e) { return ''; }
+    }
+    function b64d(str) {
+        try {
+            let x = String(str).replace(/-/g, '+').replace(/_/g, '/');
+            while (x.length % 4) x += '=';
+            return decodeURIComponent(escape(atob(x)));
+        } catch (e) { return ''; }
+    }
+    // 必修清单 → 紧凑串（name|done 每行一条）
+    function encodeReqMap(items) {
+        const txt = (items || []).filter(x => x.required)
+            .map(x => x.name + '|' + (x.done ? 1 : 0)).join('\n');
+        return b64e(txt);
+    }
+    function decodeReqMap(payload) {
+        const txt = b64d(payload);
+        if (!txt) return [];
+        return txt.split('\n').filter(Boolean).map(line => {
+            const idx = line.lastIndexOf('|');
+            const name = idx >= 0 ? line.slice(0, idx) : line;
+            const done = idx >= 0 ? line.slice(idx + 1) === '1' : false;
+            return { name: name, required: true, done: done };
+        });
+    }
+
     // 答题页 URL 模板（目录页直接进答题页需要 cid/theme/aitutorialId 等参数，自己拼不出来）
     const PAGE_TPL_KEY = 'unipus_page_tpl';
     function savePageTemplate() {
@@ -457,6 +487,40 @@
             }));
         } catch (e) {}
     }
+    // 答题页：从 URL 里取必修清单（目录页带过来的），存进本域 localStorage
+    function loadReqMapFromUrl() {
+        const m = location.search.match(/[?&]reqmap=([^&]+)/);
+        if (!m) return false;
+        const items = decodeReqMap(decodeURIComponent(m[1]));
+        if (!items.length) return false;
+        const rid = getRidForAnswer() || getRidForIndex();
+        if (!rid) return false;
+        try {
+            const map = JSON.parse(localStorage.getItem(REQ_MAP_KEY) || '{}');
+            map[rid] = { items: items, at: Date.now() };
+            localStorage.setItem(REQ_MAP_KEY, JSON.stringify(map));
+            log('已从 URL 接收必修清单', items.length, '项');
+            return true;
+        } catch (e) { return false; }
+    }
+
+    // 目录页：从 URL 里取答题页模板（答题页「返回课程目录」带过来的）
+    function loadTplFromUrl() {
+        const m = location.search.match(/[?&]tpl=([^&]+)/);
+        if (!m) return false;
+        const txt = b64d(decodeURIComponent(m[1]));
+        if (!txt) return false;
+        try {
+            const tpl = JSON.parse(txt);
+            if (tpl && tpl.base) {
+                localStorage.setItem(PAGE_TPL_KEY, JSON.stringify(tpl));
+                log('已从 URL 接收答题页模板');
+                return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
     function readPageTemplate() {
         try { return JSON.parse(localStorage.getItem(PAGE_TPL_KEY) || 'null'); } catch (e) { return null; }
     }
@@ -479,7 +543,7 @@
         }
         const tpl = readPageTemplate();
         if (!tpl || !tpl.base || !tpl.courseId) {
-            elStatus.textContent = '缺少答题页信息：请先手动进入任意一道题一次（脚本会自动记录），再回来点';
+            elStatus.textContent = '缺少答题页参数：请先在答题页点「返回课程目录」进来一次（会自动带上参数）';
             return;
         }
         nextPending = true;
@@ -507,9 +571,12 @@
             }
             const hash = '#/' + tpl.courseId + '/courseware/' + target.unit + '/' +
                 target.section + '/' + target.node + '/' + target.group;
+            // 跨域：把必修清单塞进 URL，答题页读取后存进自己的 localStorage
+            const payload = encodeReqMap(items);
+            const glue = (tpl.base.indexOf('?') >= 0 ? '&' : '?') + 'reqmap=' + encodeURIComponent(payload);
             elStatus.textContent = '进入必修：' + cand.name + '…';
-            log('进入必修 →', cand.name, target.node);
-            location.href = tpl.base + hash;
+            log('进入必修 →', cand.name, target.node, '清单', payload.length, '字符');
+            location.href = tpl.base + glue + hash;
         } catch (e) {
             elStatus.textContent = '跳转失败：' + e.message;
         } finally {
@@ -527,7 +594,7 @@
             rec = rid ? map[rid] : (Object.keys(map).length === 1 ? map[Object.keys(map)[0]] : null);
         } catch (e) {}
         if (!rec || !rec.items || !rec.items.length) {
-            elStatus.textContent = '还没有必修清单缓存：请先打开一次课程目录页（脚本会自动记录）';
+            elStatus.textContent = '还没有必修清单：请在课程目录页点「进入必修题目」进来（会自动带上清单）';
             return;
         }
         const cur = parseCourseHash();
@@ -584,7 +651,12 @@
         const rm = location.search.match(/[?&]courseResourceId=(\d+)/);
         const courseResourceId = rm ? rm[1] : '';
         if (courseResourceId) {
+            // 跨域：把答题页 URL 模板带给目录页（它读不到本域 localStorage）
+            const base = location.origin + location.pathname +
+                location.search.replace(/[?&]reqmap=[^&]*/g, '');
+            const payload = b64e(JSON.stringify({ base: base, courseId: cur ? cur.courseId : '', at: Date.now() }));
             location.href = 'https://uai.unipus.cn/app/cmgt/resource-detail/' + courseResourceId +
+                '?tpl=' + encodeURIComponent(payload) +
                 (cur ? ('#' + cur.node + '&' + cur.unit) : '');
         } else {
             elStatus.textContent = '取不到 courseResourceId，请手动打开课程目录';
@@ -1251,14 +1323,16 @@
 
         // 在课程目录页自动缓存必修清单；在答题页记录 URL 模板（供目录页直接进入题目）
         if (onIndexPage) {
+            loadTplFromUrl();                       // 接收答题页带过来的 URL 模板
             setTimeout(() => cacheRequiredMap(true), 1500);
         } else {
             savePageTemplate();
+            loadReqMapFromUrl();                    // 接收目录页带过来的必修清单
         }
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.5.3');
+        log('U校园答题助手已启动 v1.5.4');
         buildUI();
     }
 
