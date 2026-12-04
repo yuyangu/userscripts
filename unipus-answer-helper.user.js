@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.6.2
+// @version      1.7.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -1060,7 +1060,39 @@
         if (elPill) elPill.style.display = open ? 'none' : 'flex';
     }
 
-    // ===== 必修判定 + 自动复制 =====
+    // ===== 轻量 toast（复制成功等即时反馈，不受面板是否收起影响）=====
+    let toastTimer = null;
+    function toast(msg, ms) {
+        try {
+            let el = document.getElementById('up-toast');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'up-toast';
+                el.style.cssText = [
+                    'position:fixed', 'left:50%', 'top:16%', 'transform:translate(-50%,-10px)',
+                    'z-index:2147483647', 'background:rgba(26,28,32,0.96)', 'color:#e8eaed',
+                    'font-size:13px', 'padding:10px 18px', 'border-radius:999px',
+                    'border:1px solid rgba(46,204,113,0.55)', 'box-shadow:0 10px 28px rgba(0,0,0,0.5)',
+                    'font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif',
+                    'opacity:0', 'transition:opacity .16s ease, transform .16s ease',
+                    'pointer-events:none', 'white-space:nowrap', 'letter-spacing:0.5px'
+                ].join(';');
+                document.body.appendChild(el);
+            }
+            el.textContent = msg;
+            requestAnimationFrame(() => {
+                el.style.opacity = '1';
+                el.style.transform = 'translate(-50%,0)';
+            });
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => {
+                el.style.opacity = '0';
+                el.style.transform = 'translate(-50%,-10px)';
+            }, ms || 1800);
+        } catch (e) {}
+    }
+
+    // ===== 必修判定 + 自动复制 ====
     // 页面进题时会弹「本单元学习时间 / 是否必修：必修」的系统提示，直接读它最准
     const reqVerdict = {};   // nodeId -> true/false，避免弹窗被点掉后判断失效
     function currentNodeName() {
@@ -1110,6 +1142,7 @@
             await navigator.clipboard.writeText(text);
             lastAutoCopyKey = key;
             if (elStatus) elStatus.textContent = '必修题：题目已自动复制到剪贴板（' + list.length + ' 题）';
+            toast('复制成功！');
             log('自动复制必修题目', list.length, '题');
         } catch (e) {
             lastAutoCopyKey = key;
@@ -1253,7 +1286,7 @@
             elPreview.value = text;
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(text).then(
-                    () => { elStatus.textContent = '已提取 ' + list.length + ' 道题，并复制到剪贴板（可直接发给 AI 求解）'; },
+                    () => { elStatus.textContent = '已提取 ' + list.length + ' 道题，并复制到剪贴板（可直接发给 AI 求解）'; toast('复制成功！'); },
                     () => { elStatus.textContent = '已提取 ' + list.length + ' 道题（复制失败，请手动从下方文本框复制）'; }
                 );
             } else {
@@ -1459,7 +1492,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.6.2');
+        log('U校园答题助手已启动 v1.7.0');
         buildUI();
     }
 
