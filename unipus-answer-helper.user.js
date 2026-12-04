@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.4.7
+// @version      1.5.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -295,6 +295,115 @@
             return text;
         } catch (e) {
             return '';
+        }
+    }
+
+    // ===================== 下一题（按课程结构顺序跳转）=====================
+    // 答题页 hash 形如：#/course-v2:xxx+yyy+zzz/courseware/<unit>/<section>/<node>/<group>
+    function parseCourseHash() {
+        const h = decodeURIComponent(location.hash || '');
+        const m = h.match(/^#\/(.+?)\/courseware\/([^\/]+)\/([^\/]+)\/([^\/]+)\/([^\/]+)/);
+        if (!m) return null;
+        return { courseId: m[1], unit: m[2], section: m[3], node: m[4], group: m[5] };
+    }
+
+    async function fetchCourseTree(courseId) {
+        const path = 'course/api/course/' + courseId + '/default';
+        const candidates = [
+            path,
+            'https://ucontentapi.unipus.cn/' + path,
+            'https://uai.unipus.cn/' + path,
+            'https://ucontent.unipus.cn/' + path,
+        ];
+        for (const u of candidates) {
+            try {
+                const r = await fetch(u, { credentials: 'include' });
+                if (!r.ok) continue;
+                const txt = await r.text();
+                if (!txt) continue;
+                const j = JSON.parse(txt);
+                if (j && (j.course || j.code === 0)) {
+                    const course = j.course ? JSON.parse(j.course) : j;
+                    if (course && course.units) return course;
+                }
+            } catch (e) {}
+        }
+        return null;
+    }
+
+    // 按"深度优先 + 目录显示顺序"展平出所有 node（含所属 unit/section 和首个 group）
+    function flattenNodes(course) {
+        const out = [];
+        const walk = (nodes, unit, section) => {
+            (nodes || []).forEach(n => {
+                const role = n.role || '';
+                if (role === 'unit') { walk(n.children, n.id, ''); return; }
+                if (role === 'section') { walk(n.children, unit, n.id); return; }
+                if (role === 'node') {
+                    const kids = n.children || [];
+                    const g = kids.find(c => c.role === 'group') || kids[0];
+                    out.push({
+                        node: n.id, name: n.name || '',
+                        unit: unit, section: section,
+                        group: g ? g.id : ''
+                    });
+                }
+                walk(n.children, unit, section);
+            });
+        };
+        walk(course.units || [], '', '');
+        return out;
+    }
+
+    let nextPending = false;
+    async function gotoNextNode() {
+        if (nextPending) return;
+        const cur = parseCourseHash();
+        if (!cur) {
+            elStatus.textContent = '当前不在答题页（URL 里没有课程路由），请先进入一个题目';
+            return;
+        }
+        nextPending = true;
+        elStatus.textContent = '正在获取课程目录…';
+        try {
+            const course = await fetchCourseTree(cur.courseId);
+            if (!course) {
+                elStatus.textContent = '获取课程目录失败（接口不可达），请手动回目录选择';
+                return;
+            }
+            const list = flattenNodes(course);
+            const idx = list.findIndex(x => x.node === cur.node);
+            if (idx < 0) {
+                elStatus.textContent = '在课程目录里没找到当前题目（' + cur.node + '）';
+                return;
+            }
+            const next = list[idx + 1];
+            if (!next) {
+                elStatus.textContent = '已经是最后一个题目了';
+                return;
+            }
+            const hash = '#/' + cur.courseId + '/courseware/' + next.unit + '/' +
+                next.section + '/' + next.node + '/' + next.group;
+            elStatus.textContent = '跳到下一个：' + (next.name || next.node) + '…';
+            log('下一题 →', next.name, next.node);
+            location.hash = hash;
+        } catch (e) {
+            elStatus.textContent = '跳转失败：' + e.message;
+        } finally {
+            nextPending = false;
+        }
+    }
+
+    // 回课程目录页（uai 资源详情）
+    function gotoCourseIndex() {
+        const cur = parseCourseHash();
+        const rm = location.search.match(/[?&]courseResourceId=(\d+)/);
+        const courseResourceId = rm ? rm[1] : '';
+        if (courseResourceId) {
+            location.href = 'https://uai.unipus.cn/app/cmgt/resource-detail/' + courseResourceId +
+                (cur ? ('#' + cur.node + '&' + cur.unit) : '');
+        } else {
+            elStatus.textContent = '取不到 courseResourceId，请手动打开课程目录';
         }
     }
 
@@ -879,6 +988,20 @@
             r.fail.forEach(u => { try { window.open(u, '_blank'); } catch (e) {} });
         });
         elPanel.appendChild(btnAudio);
+
+        const btnNext = document.createElement('button');
+        btnNext.className = 'up-btn up-green';
+        btnNext.textContent = '下一题 ▶（按课程目录顺序）';
+        btnNext.title = '按课程结构顺序跳到下一题，不用回目录再找；已是最后一题会提示';
+        btnNext.addEventListener('click', gotoNextNode);
+        elPanel.appendChild(btnNext);
+
+        const btnIndex = document.createElement('button');
+        btnIndex.className = 'up-btn';
+        btnIndex.textContent = '返回课程目录';
+        btnIndex.title = '回到资源详情页的教程目录，可重新选择必修任务';
+        btnIndex.addEventListener('click', gotoCourseIndex);
+        elPanel.appendChild(btnIndex);
         elPanel.appendChild(elPreview);
         elPanel.appendChild(elAnswer);
         elPanel.appendChild(delayRow);
@@ -904,7 +1027,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.4.7');
+        log('U校园答题助手已启动 v1.5.0');
         buildUI();
     }
 
