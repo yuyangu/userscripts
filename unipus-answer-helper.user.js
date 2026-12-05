@@ -1,8 +1,8 @@
 ﻿// ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      2.3.0
-// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持采样级原音注入自动作答——直接把该词标准原音写进录音器 PCM，让驰声/腾讯SOE真实评测打分
+// @version      2.4.0
+// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持随机分数自动作答；并内置学习时长保活（防挂起/自动翻节/计时请求抓取）
 // @author       小布
 // @match        https://*.unipus.cn/*
 // @grant        none
@@ -32,6 +32,12 @@
         SCORE_MAX: 96,             // 随机分数上限
         SCORE_DELAY_MIN: 1200,     // 词间随机延迟下限（毫秒）
         SCORE_DELAY_MAX: 3200,     // 词间随机延迟上限（毫秒）
+        KEEPALIVE: true,           // 学习时长保活（防挂起）
+        KEEPALIVE_INTERVAL: 30,    // 保活间隔（秒）
+        AUTO_NEXT: false,          // 自动点「下一节/下一个」
+        NEXT_INTERVAL: 90,         // 自动翻节间隔（秒）
+        SNIFF_TIME: true,          // 抓取计时相关请求
+        PILL_POS: null,            // 悬浮球位置 {left, top}
     };
     const STORAGE_KEY = 'unipus_helper_settings_v2';
     const settings = Object.assign({}, DEFAULTS);
@@ -604,6 +610,119 @@
             scoreRunning = false; scoreStop = false;
             updateScoreButton();
         }
+    }
+
+    // ===================== 学习时长保活（原「学习时长助手」并入） =====================
+    // 作用：让课程页保持活跃、按节奏自动翻节，使平台按真实在线时间累计「必修学习时长」；
+    // 同时抓取 study/duration/active/trade/progress 相关请求，方便确认计时口径。
+    const studyHits = [];
+    const TIME_API_RE = /study|duration|active|trade|progress|learn|timing/i;
+    let keepAliveCtx = null;
+    let studySessionStart = Date.now();
+
+    function recordStudyHit(item) {
+        studyHits.push(item);
+        if (studyHits.length > 300) studyHits.shift();
+        if (elTimeLog) {
+            elTimeLog.textContent = studyHits.slice(-60).map(h =>
+                '[' + h.t + '] ' + h.method + ' ' + String(h.url).replace(location.origin, '').slice(0, 120) + (h.body ? ('  ' + h.body.slice(0, 100)) : '')
+            ).join('\n');
+            elTimeLog.scrollTop = elTimeLog.scrollHeight;
+        }
+        log('计时请求', item.method, item.url, item.body || '');
+    }
+    function installNetHooks() {
+        // fetch
+        const of = window.fetch;
+        if (of && !of.__upTimeHooked) {
+            window.fetch = function (input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                const method = (init && init.method) || (input && input.method) || 'GET';
+                let body = '';
+                try { if (init && typeof init.body === 'string') body = init.body; } catch (e) {}
+                const p = of.apply(this, arguments);
+                if (settings.SNIFF_TIME && TIME_API_RE.test(url)) {
+                    recordStudyHit({ t: new Date().toLocaleTimeString(), method, url, body });
+                }
+                return p;
+            };
+            window.fetch.__upTimeHooked = true;
+        }
+        // XHR
+        const OX = window.XMLHttpRequest;
+        if (OX && !OX.__upTimeHooked) {
+            const oOpen = OX.prototype.open, oSend = OX.prototype.send;
+            OX.prototype.open = function (m, u) { this.__upM = m; this.__upU = u; return oOpen.apply(this, arguments); };
+            OX.prototype.send = function (b) {
+                if (settings.SNIFF_TIME && this.__upU && TIME_API_RE.test(String(this.__upU))) {
+                    const rec = { t: new Date().toLocaleTimeString(), method: this.__upM, url: String(this.__upU), body: typeof b === 'string' ? b : '' };
+                    recordStudyHit(rec);
+                    this.addEventListener('load', () => { try { rec.resp = String(this.responseText || '').slice(0, 300); } catch (e) {} });
+                }
+                return oSend.apply(this, arguments);
+            };
+            OX.__upTimeHooked = true;
+        }
+        log('计时请求嗅探已开启');
+    }
+    function ensureKeepAliveAudio() {
+        if (keepAliveCtx) {
+            if (keepAliveCtx.state === 'suspended') { try { keepAliveCtx.resume(); } catch (e) {} }
+            return keepAliveCtx;
+        }
+        try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            keepAliveCtx = new AC();
+            const osc = keepAliveCtx.createOscillator();
+            const g = keepAliveCtx.createGain();
+            g.gain.value = 0;
+            osc.connect(g); g.connect(keepAliveCtx.destination);
+            osc.start();
+            log('静音音频上下文已启动（防标签页节流）');
+        } catch (e) { log('音频上下文启动失败', e.message); }
+        return keepAliveCtx;
+    }
+    function pokeAlive() {
+        try {
+            const fire = (type) => document.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, clientX: 5, clientY: 5 }));
+            fire('mousemove'); fire('mousedown'); fire('mouseup');
+            window.dispatchEvent(new Event('focus'));
+            const sc = document.scrollingElement || document.documentElement;
+            if (sc) {
+                const y = sc.scrollTop;
+                sc.scrollTop = y + 1;
+                setTimeout(() => { sc.scrollTop = y; }, 120);
+            }
+            if (keepAliveCtx && keepAliveCtx.state === 'suspended') keepAliveCtx.resume().catch(() => {});
+        } catch (e) {}
+    }
+    const NEXT_TEXTS = ['下一节', '下一个', '下一页', '继续学习', '下一单元', '继续', 'Next'];
+    function findNextButton() {
+        const list = Array.from(document.querySelectorAll('button, a, div[role="button"], span[role="button"]'));
+        for (const el of list) {
+            const t = (el.innerText || el.textContent || '').trim();
+            if (!t || t.length > 8) continue;
+            if (!NEXT_TEXTS.some(x => t === x || t.indexOf(x) === 0)) continue;
+            const cls = String(el.className || '');
+            if (/disabled|disable/i.test(cls)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            return { el, text: t };
+        }
+        return null;
+    }
+    async function autoNextTick() {
+        if (!settings.AUTO_NEXT) return;
+        const hit = findNextButton();
+        if (!hit) return;
+        log('自动翻节：点击「' + hit.text + '」');
+        hit.el.click();
+        await new Promise(r => setTimeout(r, 1500));
+    }
+    function fmtSession() {
+        const s = Math.floor((Date.now() - studySessionStart) / 1000);
+        const p = n => String(n).padStart(2, '0');
+        return p(Math.floor(s / 3600)) + ':' + p(Math.floor(s % 3600 / 60)) + ':' + p(s % 60);
     }
 
     // ===================== 工具 =====================
@@ -1605,6 +1724,7 @@
 
     // ===================== 右下角面板 =====================
     let elPanel = null, elPill = null, elStatus = null, elPreview = null, elAnswer = null, elResult = null, elFillBtn = null;
+    let elTimeLog = null, elTimeStat = null;
     let panelVisible = false;
 
     function injectStyle() {
@@ -1616,19 +1736,20 @@
     -webkit-font-smoothing: antialiased;
 }
 #up-pill {
-    position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
+    position: fixed; left: 10px; bottom: 10px; z-index: 2147483647;
     display: flex; align-items: center; gap: 7px;
     background: rgba(22,24,26,0.92); color: #e8eaed;
     font-size: 12px; padding: 8px 13px; border-radius: 999px;
     border: 1px solid rgba(255,255,255,0.14);
     box-shadow: 0 4px 16px rgba(0,0,0,0.4);
-    cursor: pointer; user-select: none;
+    cursor: grab; user-select: none;
 }
+#up-pill:active { cursor: grabbing; }
 #up-pill:hover { background: rgba(42,46,50,0.95); }
 #up-pill .up-dot { width: 7px; height: 7px; border-radius: 50%; background: #4f8ef7; flex: 0 0 auto; }
 #up-pill.filling .up-dot { background: #f0b429; }
 #up-panel {
-    position: fixed; right: 12px; bottom: 12px; z-index: 2147483647;
+    position: fixed; left: 10px; bottom: 10px; z-index: 2147483647;
     width: 300px;
     max-height: calc(100vh - 24px);
     overflow-y: auto; overscroll-behavior: contain;
@@ -1636,6 +1757,11 @@
     border-radius: 12px; border: 1px solid rgba(255,255,255,0.14);
     box-shadow: 0 8px 28px rgba(0,0,0,0.5);
     padding: 10px 12px 11px;
+}
+#up-panel .up-time-log {
+    margin: 6px 0 2px; padding: 6px 8px; height: 92px; overflow: auto;
+    background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 7px; font: 10.5px/1.45 Consolas, monospace; color: #9da7b3; white-space: pre-wrap;
 }
 #up-panel::-webkit-scrollbar { width: 6px; }
 #up-panel::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 3px; }
@@ -1709,6 +1835,48 @@
         panelVisible = open;
         if (elPanel) elPanel.style.display = open ? 'block' : 'none';
         if (elPill) elPill.style.display = open ? 'none' : 'flex';
+    }
+
+    // ===== 悬浮球/面板拖拽 + 位置记忆 =====
+    function restorePos(el, key) {
+        const pos = settings[key];
+        if (pos && typeof pos.left === 'number' && typeof pos.top === 'number') {
+            const left = Math.max(0, Math.min(window.innerWidth - 60, pos.left));
+            const top = Math.max(0, Math.min(window.innerHeight - 40, pos.top));
+            el.style.left = left + 'px';
+            el.style.top = top + 'px';
+            el.style.right = 'auto';
+            el.style.bottom = 'auto';
+        }
+    }
+    function makeDraggable(el, handle, key, onClick) {
+        let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false, moved = false;
+        handle.addEventListener('mousedown', (e) => {
+            if (e.target && e.target.classList && e.target.classList.contains('up-min')) return;
+            dragging = true; moved = false;
+            sx = e.clientX; sy = e.clientY;
+            const r = el.getBoundingClientRect();
+            ox = r.left; oy = r.top;
+            el.style.left = ox + 'px'; el.style.top = oy + 'px';
+            el.style.right = 'auto'; el.style.bottom = 'auto';
+            e.preventDefault();
+        });
+        window.addEventListener('mousemove', (e) => {
+            if (!dragging) return;
+            const dx = e.clientX - sx, dy = e.clientY - sy;
+            if (Math.abs(dx) + Math.abs(dy) > 4) moved = true;
+            const nx = Math.max(0, Math.min(window.innerWidth - 40, ox + dx));
+            const ny = Math.max(0, Math.min(window.innerHeight - 30, oy + dy));
+            el.style.left = nx + 'px'; el.style.top = ny + 'px';
+        });
+        window.addEventListener('mouseup', () => {
+            if (!dragging) return;
+            dragging = false;
+            const r = el.getBoundingClientRect();
+            settings[key] = { left: Math.round(r.left), top: Math.round(r.top) };
+            saveSettings();
+            if (!moved && typeof onClick === 'function') onClick();
+        });
     }
 
     // ===== 轻量 toast（复制成功等即时反馈，不受面板是否收起影响）=====
@@ -1878,18 +2046,19 @@
     function buildUI() {
         injectStyle();
 
-        // 折叠胶囊
+        // 折叠胶囊（可拖动，位置记忆；默认左下角，避免挡住右下角平台按钮）
         elPill = document.createElement('div');
         elPill.id = 'up-pill';
         const dot = document.createElement('span');
         dot.className = 'up-dot';
         const pillText = document.createElement('span');
-        pillText.textContent = '答题助手';
+        pillText.textContent = '助手';
         elPill.appendChild(dot);
         elPill.appendChild(pillText);
-        elPill.title = '点击打开答题助手';
-        elPill.addEventListener('click', () => setPanelOpen(true));
+        elPill.title = '点击打开助手（可拖动到任意位置）';
         document.body.appendChild(elPill);
+        restorePos(elPill, 'PILL_POS');
+        makeDraggable(elPill, elPill, 'PILL_POS', () => setPanelOpen(true));
 
         // 展开面板
         elPanel = document.createElement('div');
@@ -2084,6 +2253,105 @@
         oralRow.appendChild(btnOralHelp);
         elPanel.appendChild(oralRow);
 
+        // ===== 学习时长（原「学习时长助手」并入）=====
+        const timeSec = document.createElement('div');
+        timeSec.className = 'up-sec';
+        timeSec.textContent = '学习时长';
+        elPanel.appendChild(timeSec);
+
+        const timeStatRow = document.createElement('div');
+        timeStatRow.className = 'up-row';
+        const timeLabel = document.createElement('span');
+        timeLabel.textContent = '本次会话';
+        timeLabel.title = '只统计本页面打开后经过的时间；平台按自己的在线时长累计';
+        elTimeStat = document.createElement('span');
+        elTimeStat.style.cssText = 'font-family:Consolas,monospace;color:#9cc0ff;';
+        elTimeStat.textContent = '00:00:00';
+        timeStatRow.appendChild(timeLabel);
+        timeStatRow.appendChild(elTimeStat);
+        elPanel.appendChild(timeStatRow);
+
+        const kaRow = document.createElement('div');
+        kaRow.className = 'up-row';
+        const kaLabel = document.createElement('span');
+        kaLabel.textContent = '保活（防挂起）';
+        kaLabel.title = '定时合成鼠标/滚动事件并保持静音音频上下文，避免浏览器节流导致时长不累计';
+        const kaSwitch = document.createElement('label');
+        kaSwitch.className = 'up-switch';
+        const kaCb = document.createElement('input');
+        kaCb.type = 'checkbox';
+        kaCb.checked = !!settings.KEEPALIVE;
+        kaCb.addEventListener('change', () => {
+            settings.KEEPALIVE = kaCb.checked;
+            saveSettings();
+            if (kaCb.checked) { ensureKeepAliveAudio(); pokeAlive(); }
+        });
+        const kaTrack = document.createElement('span'); kaTrack.className = 'up-track';
+        kaSwitch.appendChild(kaCb); kaSwitch.appendChild(kaTrack);
+        kaRow.appendChild(kaLabel); kaRow.appendChild(kaSwitch);
+        elPanel.appendChild(kaRow);
+
+        const nextRow = document.createElement('div');
+        nextRow.className = 'up-row';
+        const nextLabel = document.createElement('span');
+        nextLabel.textContent = '自动翻节';
+        nextLabel.title = '定时点击页面上的「下一节/下一个/下一页/继续学习」';
+        const nextSwitch = document.createElement('label');
+        nextSwitch.className = 'up-switch';
+        const nextCb = document.createElement('input');
+        nextCb.type = 'checkbox';
+        nextCb.checked = !!settings.AUTO_NEXT;
+        nextCb.addEventListener('change', () => { settings.AUTO_NEXT = nextCb.checked; saveSettings(); });
+        const nextTrack = document.createElement('span'); nextTrack.className = 'up-track';
+        nextSwitch.appendChild(nextCb); nextSwitch.appendChild(nextTrack);
+        nextRow.appendChild(nextLabel); nextRow.appendChild(nextSwitch);
+        elPanel.appendChild(nextRow);
+
+        const nextIntRow = document.createElement('div');
+        nextIntRow.className = 'up-row';
+        const nextIntLabel = document.createElement('span');
+        nextIntLabel.textContent = '翻节间隔(秒)';
+        const nextIntInput = document.createElement('input');
+        nextIntInput.type = 'number';
+        nextIntInput.value = String(settings.NEXT_INTERVAL);
+        nextIntInput.style.cssText = 'width:64px;background:rgba(255,255,255,.08);color:#e8eaed;border:1px solid rgba(255,255,255,.2);border-radius:6px;padding:3px 6px;font-size:12px;';
+        nextIntInput.addEventListener('change', () => {
+            let v = parseInt(nextIntInput.value, 10);
+            if (isNaN(v) || v < 10) v = 90;
+            settings.NEXT_INTERVAL = v;
+            nextIntInput.value = String(v);
+            saveSettings();
+        });
+        nextIntRow.appendChild(nextIntLabel); nextIntRow.appendChild(nextIntInput);
+        elPanel.appendChild(nextIntRow);
+
+        const timeBtnRow = document.createElement('div');
+        timeBtnRow.className = 'up-nav-row';
+        const btnPoke = document.createElement('button');
+        btnPoke.className = 'up-btn';
+        btnPoke.textContent = '立即保活 / 解锁音频';
+        btnPoke.addEventListener('click', () => { ensureKeepAliveAudio(); pokeAlive(); elStatus.textContent = '已保活一次'; });
+        const btnCopyHits = document.createElement('button');
+        btnCopyHits.className = 'up-btn';
+        btnCopyHits.textContent = '复制计时请求';
+        btnCopyHits.title = '把抓到的 study/duration/active/trade/progress 请求复制出来，用于确认计时口径';
+        btnCopyHits.addEventListener('click', () => {
+            const txt = studyHits.map(h => [h.t, h.method, h.url, h.body || '', h.resp || ''].join('\t')).join('\n');
+            if (!txt) { elStatus.textContent = '还没抓到计时相关请求'; return; }
+            navigator.clipboard.writeText(txt).then(
+                () => { elStatus.textContent = '已复制 ' + studyHits.length + ' 条计时请求'; },
+                () => { elStatus.textContent = '复制失败（可用下方日志手动看）'; }
+            );
+        });
+        timeBtnRow.appendChild(btnPoke);
+        timeBtnRow.appendChild(btnCopyHits);
+        elPanel.appendChild(timeBtnRow);
+
+        elTimeLog = document.createElement('pre');
+        elTimeLog.className = 'up-time-log';
+        elTimeLog.textContent = '（等待计时相关请求…）';
+        elPanel.appendChild(elTimeLog);
+
         const btnDiag = document.createElement('button');
         btnDiag.className = 'up-btn';
         btnDiag.textContent = '导出页面诊断（.txt）';
@@ -2209,6 +2477,8 @@
         elPanel.appendChild(elResult);
         elPanel.appendChild(foot);
         document.body.appendChild(elPanel);
+        restorePos(elPanel, 'PANEL_POS');
+        makeDraggable(elPanel, head, 'PANEL_POS');
 
         // 点击页面其他区域自动收起
         document.addEventListener('click', (e) => {
@@ -2223,6 +2493,12 @@
 
         refreshStatus();
         setInterval(() => { refreshStatus(); autoCopyIfRequired(); }, 2000);
+        // 学习时长：会话计时 + 保活 + 自动翻节
+        if (elTimeStat) elTimeStat.textContent = fmtSession();
+        setInterval(() => { if (elTimeStat) elTimeStat.textContent = fmtSession(); }, 1000);
+        setInterval(() => { if (settings.KEEPALIVE) pokeAlive(); }, Math.max(10, Number(settings.KEEPALIVE_INTERVAL) || 30) * 1000);
+        setInterval(() => { autoNextTick(); }, Math.max(10, Number(settings.NEXT_INTERVAL) || 90) * 1000);
+        document.addEventListener('click', () => { if (settings.KEEPALIVE) ensureKeepAliveAudio(); }, { once: true });
 
         // 在课程目录页自动缓存必修清单；在答题页记录 URL 模板（供目录页直接进入题目）
         if (onIndexPage) {
@@ -2235,8 +2511,9 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v2.3.0');
+        log('U校园答题助手已启动 v2.4.0');
         try { window.__fifPcm = pcmFeed; } catch (e) {}
+        installNetHooks();
         buildUI();
         // 尝试提前建音频上下文；真正的解锁仍依赖一次用户手势（面板按钮点击）
         try { ensureCtx(); } catch (e) {}
@@ -2252,5 +2529,6 @@
         start();
     }
 })();
+
 
 
