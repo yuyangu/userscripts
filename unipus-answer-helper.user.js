@@ -62,7 +62,16 @@
             mono = normalizePeak(mono, 0.9);
             const srcRate = buffer.sampleRate || 48000;
             const dstRate = this.rate || 48000;
-            this.data = (Math.abs(srcRate - dstRate) < 1) ? mono : resampleTo(mono, srcRate, dstRate);
+            let data = (Math.abs(srcRate - dstRate) < 1) ? mono : resampleTo(mono, srcRate, dstRate);
+            // 首尾补静音：避免起始音被录音门限切掉、结尾被硬切
+            const head = Math.floor((Number(settings.ORAL_HEAD_PAD_MS) || 0) / 1000 * dstRate);
+            const tail = Math.floor((Number(settings.ORAL_TAIL_PAD_MS) || 0) / 1000 * dstRate);
+            if (head > 0 || tail > 0) {
+                const padded = new Float32Array(data.length + head + tail);
+                padded.set(data, head);
+                data = padded;
+            }
+            this.data = data;
             this.cursor = 0;
             this.active = false;
             return this.duration;
