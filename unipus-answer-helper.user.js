@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.8.0
-// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题（滚动定位+真实坐标点击）；填写延迟默认10~20秒可在面板调节
+// @version      1.9.0
+// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；新增录音题（词汇跟读等）语音生成自动作答——把每词的标准原音注入麦克风，让驰声/腾讯SOE评测引擎按原生发音打分
 // @author       小布
 // @match        https://*.unipus.cn/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // @updateURL    https://cdn.jsdelivr.net/gh/yuyangu/userscripts@main/unipus-answer-helper.user.js
 // @downloadURL  https://cdn.jsdelivr.net/gh/yuyangu/userscripts@main/unipus-answer-helper.user.js
 // ==/UserScript==
@@ -22,12 +22,298 @@
         FILL_DELAY_MAX: 20,  // 填写间隔上限（秒）—— 0~0 表示立即全部填入
         AUTO_SUBMIT: false,  // 全部填完后自动点「提交」（含确认弹窗）
         AUTO_COPY_REQ: false, // 识别为必修题时自动提取并复制题目（默认关）
+        INJECT_ENABLED: true,      // 录音题：语音注入麦克风（核心开关）
+        ORAL_HEAD_PAD_MS: 150,     // 注入音频前补静音，防止首音被截
+        ORAL_TAIL_PAD_MS: 250,     // 注入音频后补静音
+        ORAL_STOP_MARGIN_MS: 450,  // 音频播完后多久点停止录音
+        ORAL_MAX_WAIT_SCORE_MS: 15000, // 单词评测分数最长等待
+        ORAL_REDO_EXISTING: false, // 已有分数的词是否重录（默认跳过）
     };
     const STORAGE_KEY = 'unipus_helper_settings_v2';
     const settings = Object.assign({}, DEFAULTS);
     try { Object.assign(settings, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')); } catch (e) {}
     function saveSettings() {
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) {}
+    }
+
+    // ===================== 语音生成·麦克风注入（录音题核心） =====================
+    // 逆向自 U校园录音链路（question-a2d58aea.js + ufe/third/recorder/recorder.js）：
+    //   navigator.mediaDevices.getUserMedia({audio:true})
+    //     -> new AudioContext() -> createMediaStreamSource(stream)
+    //     -> Recorder(source)（scriptProcessor 采集 WAV）
+    //     -> 驰声(chivox)/腾讯SOE 评测 -> 分数写入 .practice-score
+    // 关键：录音通道在第一次录音时建立并被页面复用。所以只要第一次 getUserMedia
+    // 被本脚本接管（返回注入流），之后每一题的录音都从注入流取音频——
+    // 每题作答前把该题原音解码成 AudioBuffer，在录音真正开始时灌进注入流即可。
+    let injCtx = null;
+    let injDest = null;        // 常驻注入出口：页面录音通道固定接它
+    let armedBuffer = null;    // 待灌入的作答音频
+    let injWired = false;      // 页面录音通道是否已接到注入流
+
+    function ensureCtx() {
+        if (!injCtx) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return null;
+            injCtx = new AC();
+            try {   // 静音振荡器保活，避免上下文被浏览器挂起
+                const osc = injCtx.createOscillator();
+                const g = injCtx.createGain();
+                g.gain.value = 0;
+                osc.connect(g); g.connect(injCtx.destination);
+                osc.start();
+            } catch (e) {}
+        }
+        if (injCtx.state === 'suspended') { try { injCtx.resume(); } catch (e) {} }
+        return injCtx;
+    }
+    function armAudio(buf) { armedBuffer = buf; }
+    function playArmedIntoDest() {
+        if (!injDest || !armedBuffer) return 0;
+        const ctx = ensureCtx();
+        if (!ctx) return 0;
+        try { ctx.resume(); } catch (e) {}
+        try {
+            const src = ctx.createBufferSource();
+            src.buffer = armedBuffer;
+            src.connect(injDest);
+            try {   // 同时静音接扬声器，保证时钟推进
+                const g = ctx.createGain(); g.gain.value = 0;
+                src.connect(g); g.connect(ctx.destination);
+            } catch (e) {}
+            src.start(0);
+            return armedBuffer.duration;
+        } catch (e) { log('注入播放失败:', e && e.message); return 0; }
+    }
+    function fetchArrayBuffer(url) {
+        return fetch(url, { credentials: 'include' }).then(r => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.arrayBuffer();
+        });
+    }
+    function decodeAudio(ctx, ab) {
+        return new Promise((resolve, reject) => {
+            const p = ctx.decodeAudioData(ab.slice(0), resolve, reject);
+            if (p && typeof p.then === 'function') p.then(resolve, reject);
+        });
+    }
+    function padBuffer(ctx, buf, headMs, tailMs) {
+        const sr = buf.sampleRate;
+        const head = Math.floor((headMs || 0) / 1000 * sr);
+        const tail = Math.floor((tailMs || 0) / 1000 * sr);
+        if (head <= 0 && tail <= 0) return buf;
+        const out = ctx.createBuffer(buf.numberOfChannels, buf.length + head + tail, sr);
+        for (let c = 0; c < buf.numberOfChannels; c++) out.getChannelData(c).set(buf.getChannelData(c), head);
+        return out;
+    }
+    function waitForU(fn, timeout, interval) {
+        timeout = timeout || 4000; interval = interval || 120;
+        return new Promise(resolve => {
+            const end = Date.now() + timeout;
+            (function loop() {
+                let ok = false;
+                try { ok = !!fn(); } catch (e) {}
+                if (ok) return resolve(true);
+                if (Date.now() > end) return resolve(false);
+                setTimeout(loop, interval);
+            })();
+        });
+    }
+
+    const liveAudioUrls = [];
+    function noteAudioUrl(u) {
+        if (!u || typeof u !== 'string' || /^(data|blob):/i.test(u)) return;
+        if (liveAudioUrls[liveAudioUrls.length - 1] === u) return;
+        liveAudioUrls.push(u.replace(/&amp;/g, '&'));
+        if (liveAudioUrls.length > 100) liveAudioUrls.shift();
+    }
+    function installMicHook() {
+        // 接管 getUserMedia：仅在「已生成作答音频」时接管（保证手动录音不受影响）
+        const md = navigator.mediaDevices;
+        if (md && typeof md.getUserMedia === 'function') {
+            const orig = md.getUserMedia.bind(md);
+            md.getUserMedia = function (constraints) {
+                if (settings.INJECT_ENABLED && armedBuffer) {
+                    try {
+                        const ctx = ensureCtx();
+                        if (ctx) {
+                            try { ctx.resume(); } catch (e) {}
+                            if (!injDest) injDest = ctx.createMediaStreamDestination();
+                            injWired = true;
+                            log('录音通道已接入注入流（麦克风 → 生成语音）');
+                            return Promise.resolve(injDest.stream);
+                        }
+                    } catch (e) { log('注入接管失败，回退真实麦克风:', e && e.message); }
+                }
+                return orig(constraints);
+            };
+        }
+        // 捕获页面播放的音频地址（找原音兜底）
+        try {
+            const proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+            if (proto && proto.play) {
+                const op = proto.play;
+                proto.play = function () {
+                    try { noteAudioUrl(this.currentSrc || this.src); } catch (e) {}
+                    return op.apply(this, arguments);
+                };
+            }
+        } catch (e) {}
+        log('麦克风注入钩子已就绪（仅在生成作答音频后接管）');
+    }
+
+    // ===================== 录音题（词汇跟读等）自动作答 =====================
+    let oralRunning = false, oralStop = false;
+
+    function reactFiber(el) {
+        if (!el) return null;
+        const ks = Object.keys(el);
+        for (let i = 0; i < ks.length; i++) {
+            const k = ks[i];
+            if (k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0) return el[k];
+        }
+        return null;
+    }
+    function findPropsUp(el, pred, maxDepth) {
+        maxDepth = maxDepth || 40;
+        let f = reactFiber(el);
+        while (f && maxDepth-- > 0) {
+            const p = f.memoizedProps;
+            if (p && typeof p === 'object' && pred(p)) return p;
+            f = f.return;
+        }
+        return null;
+    }
+
+    function getActiveSlide() {
+        let s = document.querySelector('.swiper-vocabulary-slide.swiper-slide-active');
+        if (!s || !s.querySelector('.question-vocabulary-base')) {
+            const all = Array.from(document.querySelectorAll('.swiper-vocabulary-slide'))
+                .filter(x => x.querySelector('.question-vocabulary-base') && isVisible(x));
+            if (all.length === 1) s = all[0];
+        }
+        return s || null;
+    }
+
+    function getActiveVocab() {
+        const slide = getActiveSlide();
+        if (!slide) return null;
+        const wordEl = slide.querySelector('.vocWord') || slide.querySelector('.question-vocabulary-base');
+        const word = wordEl ? (wordEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        let sound = '';
+        const a = slide.querySelector('audio');
+        if (a) sound = (a.getAttribute('src') || a.src || '').replace(/&amp;/g, '&');
+        if (!sound) {
+            const holder = slide.querySelector('.question-vocabulary-base') || slide;
+            const p = findPropsUp(holder, pr => typeof pr.sound === 'string' && pr.sound.length > 4);
+            if (p) sound = String(p.sound).replace(/&amp;/g, '&');
+        }
+        if (!sound && liveAudioUrls.length) sound = liveAudioUrls[liveAudioUrls.length - 1];
+        const rec = slide.querySelector('.practice-recorder .ucomp-recorder') || slide.querySelector('.ucomp-recorder');
+        const scoreEl = slide.querySelector('.practice-score .score-wrapper .score')
+            || slide.querySelector('.question-vocabulary-practice-score .score-wrapper .score');
+        const nextBtn = document.querySelector('.question-vocabulary .action.next');
+        const totalEl = document.querySelector('.question-vocabulary .ratio span:nth-child(2)');
+        const total = totalEl ? (parseInt((totalEl.textContent || '').replace(/\D/g, ''), 10) || 0) : 0;
+        return { slide, word, sound, rec, scoreEl, nextBtn, total };
+    }
+
+    function recIsRecording(rec) { return !!(rec && rec.querySelector('.recordCircle')); }
+    function recIdleBtn(rec) { return rec ? rec.querySelector('.button-record') : null; }
+    function recStopTarget(rec) { const c = rec && rec.querySelector('.recordCircle'); return c || recIdleBtn(rec); }
+    function readScoreNum(el) {
+        if (!el) return NaN;
+        const n = parseFloat((el.textContent || '').trim());
+        return isNaN(n) ? NaN : n;
+    }
+
+    async function answerOneVocab(v, idx, total) {
+        const head = (total ? ('词 ' + idx + '/' + total) : '词 #' + idx) + '「' + (v.word || '').slice(0, 24) + '」';
+        // 已有分数默认跳过（重跑时避免重复录音）
+        if (!settings.ORAL_REDO_EXISTING) {
+            const has = readScoreNum(v.slide.querySelector('.practice-score .score-wrapper .score'));
+            if (!isNaN(has)) { log(head, '已有分数', has, '跳过'); elStatus.textContent = head + ' 已有分数 ' + has + '，跳过'; return has; }
+        }
+        // 1) 生成作答音频（该词原音）
+        let buf = null;
+        if (v.sound) {
+            try {
+                const ab = await fetchArrayBuffer(v.sound);
+                const ctx = ensureCtx();
+                buf = await decodeAudio(ctx, ab);
+                buf = padBuffer(ctx, buf, settings.ORAL_HEAD_PAD_MS, settings.ORAL_TAIL_PAD_MS);
+                log(head, '已生成作答音频(原音)', buf.duration.toFixed(2) + 's');
+            } catch (e) { log(head, '原音加载失败:', e && e.message); }
+        }
+        if (!buf) elStatus.textContent = head + '：无原音可用，本次走真实麦克风';
+        armAudio(buf);   // 先 arm：第一次录音时 getUserMedia 才会被接管成注入流
+        // 2) 点开始录音
+        const idle = recIdleBtn(v.rec);
+        if (!idle) { log(head, '未找到录音按钮'); return null; }
+        idle.click();
+        // 3) 等录音真正开始（出现录音中的圆环）
+        const started = await waitForU(() => recIsRecording(v.rec), 6000, 100);
+        if (!started) { log(head, '录音未能启动（检查是否弹了麦克风授权）'); return null; }
+        // 4) 灌入生成语音
+        let dur = 9;   // 未注入时按平台 recordTime≈10s 等待
+        if (buf) dur = playArmedIntoDest();
+        // 5) 播完即停（平台到 recordTime 也会自动停）
+        const hardStop = (dur + settings.ORAL_STOP_MARGIN_MS / 1000) * 1000;
+        const t0 = Date.now();
+        while (Date.now() - t0 < hardStop + 3000) {
+            if (!recIsRecording(v.rec)) break;
+            if (Date.now() - t0 >= hardStop) break;
+            if (oralStop) break;
+            await new Promise(r => setTimeout(r, 120));
+        }
+        if (recIsRecording(v.rec)) { const t = recStopTarget(v.rec); if (t) { try { t.click(); } catch (e) {} } }
+        // 6) 等评测分数
+        const t1 = Date.now();
+        while (Date.now() - t1 < settings.ORAL_MAX_WAIT_SCORE_MS && !oralStop) {
+            const cur = getActiveVocab() || v;
+            const n = readScoreNum(cur.scoreEl || (v.slide && v.slide.querySelector('.practice-score .score-wrapper .score')));
+            if (!isNaN(n)) { log(head, '得分:', n); elStatus.textContent = head + ' 得分 ' + n; return n; }
+            if (v.slide.querySelector('.practice-score-done')) { log(head, '已作答（回放可用，分数未渲染）'); return 0; }
+            await new Promise(r => setTimeout(r, 300));
+        }
+        log(head, '未取到分数');
+        return null;
+    }
+
+    async function runOralAuto() {
+        if (oralRunning) { log('录音自动作答已在运行'); return; }
+        ensureCtx();   // 借用户点击手势解锁音频上下文
+        oralRunning = true; oralStop = false;
+        updateOralButtons();
+        let done = 0, fail = 0;
+        try {
+            for (let guard = 0; guard < 500 && !oralStop; guard++) {
+                const v = getActiveVocab();
+                if (!v || !v.rec) { elStatus.textContent = '当前不是录音题（未找到词汇跟读的录音按钮）'; break; }
+                const sc = await answerOneVocab(v, done + fail + 1, v.total);
+                if (sc == null) fail++; else done++;
+                if (oralStop) break;
+                // 答完当前词再前进；没有可点的「下一个」说明已到最后一词
+                if (v.nextBtn && !v.nextBtn.classList.contains('disabled')) {
+                    v.nextBtn.click();
+                    await new Promise(r => setTimeout(r, 900));
+                } else break;
+            }
+            elStatus.textContent = '录音自动作答结束：出分 ' + done + '，未取到分 ' + fail;
+            log('录音自动作答结束: 出分', done, '未取到分', fail);
+        } catch (e) {
+            log('录音自动作答异常:', e && e.message);
+        } finally {
+            oralRunning = false; oralStop = false;
+            updateOralButtons();
+        }
+    }
+
+    let btnOralAuto = null;
+    function updateOralButtons() {
+        if (!btnOralAuto) return;
+        btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音题·语音注入自动作答';
+        btnOralAuto.className = 'up-btn ' + (oralRunning ? 'up-stop' : 'up-green');
+        btnOralAuto.title = '逐词：生成该词原音 → 注入麦克风 → 平台自动评测打分 → 下一词';
     }
 
     // ===================== 工具 =====================
@@ -1433,6 +1719,30 @@
         elPanel.appendChild(head);
         elPanel.appendChild(elStatus);
         elPanel.appendChild(btnExtract);
+
+        // 录音题（词汇跟读等）：语音注入自动作答
+        const oralRow = document.createElement('div');
+        oralRow.className = 'up-nav-row';
+        btnOralAuto = document.createElement('button');
+        updateOralButtons();
+        btnOralAuto.addEventListener('click', () => {
+            if (oralRunning) { oralStop = true; log('已请求停止录音自动作答…'); }
+            else { runOralAuto(); }
+        });
+        const btnOralHelp = document.createElement('button');
+        btnOralHelp.className = 'up-btn';
+        btnOralHelp.textContent = '录音题说明';
+        btnOralHelp.title = '进入词汇跟读题后使用；注入仅在生成作答音频后接管麦克风，不影响手动录音';
+        btnOralHelp.addEventListener('click', () => {
+            const v = getActiveVocab();
+            elStatus.textContent = v
+                ? ('当前词「' + (v.word || '?') + '」原音' + (v.sound ? '已找到' : '未找到') + (v.total ? ('，共 ' + v.total + ' 词') : '') + '。点「录音题·语音注入自动作答」开始')
+                : '当前页面不是词汇跟读题（未找到单词卡片）';
+        });
+        oralRow.appendChild(btnOralAuto);
+        oralRow.appendChild(btnOralHelp);
+        elPanel.appendChild(oralRow);
+
         const btnDiag = document.createElement('button');
         btnDiag.className = 'up-btn';
         btnDiag.textContent = '导出页面诊断（.txt）';
@@ -1584,9 +1894,14 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.8.0');
+        log('U校园答题助手已启动 v1.9.0');
         buildUI();
+        // 尝试提前建音频上下文；真正的解锁仍依赖一次用户手势（面板按钮点击）
+        try { ensureCtx(); } catch (e) {}
     }
+
+    // document-start 先装钩子（录音注入、音频地址捕获），UI 等 DOM 就绪再挂
+    installMicHook();
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', start);
