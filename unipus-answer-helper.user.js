@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      2.4.0
+// @version      2.5.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持随机分数自动作答；并内置学习时长保活（防挂起/自动翻节/计时请求抓取）
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -1750,7 +1750,7 @@
 #up-pill.filling .up-dot { background: #f0b429; }
 #up-panel {
     position: fixed; left: 10px; bottom: 10px; z-index: 2147483647;
-    width: 300px;
+    width: 320px;
     max-height: calc(100vh - 24px);
     overflow-y: auto; overscroll-behavior: contain;
     background: rgba(22,24,26,0.96); color: #e8eaed; font-size: 12px;
@@ -1758,6 +1758,19 @@
     box-shadow: 0 8px 28px rgba(0,0,0,0.5);
     padding: 10px 12px 11px;
 }
+#up-panel .up-tabs { display: flex; gap: 4px; margin: 8px 0 7px; }
+#up-panel .up-tab {
+    flex: 1; padding: 5px 0; font-size: 11.5px; border-radius: 7px;
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.05);
+    color: #c9d1d9; cursor: pointer; font-family: inherit;
+}
+#up-panel .up-tab:hover { background: rgba(255,255,255,0.1); }
+#up-panel .up-tab.active {
+    background: rgba(79,142,247,0.22); border-color: rgba(79,142,247,0.6);
+    color: #cfe0ff; font-weight: 600;
+}
+#up-panel .up-pane { display: none; }
+#up-panel .up-pane.active { display: block; }
 #up-panel .up-time-log {
     margin: 6px 0 2px; padding: 6px 8px; height: 92px; overflow: auto;
     background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.12);
@@ -2064,6 +2077,35 @@
         elPanel = document.createElement('div');
         elPanel.id = 'up-panel';
 
+        // ===== 标签页：答题 / 口语 / 学习时长 / 工具 =====
+        const TAB_DEFS = [
+            ['answer', '答题'],
+            ['oral', '口语'],
+            ['study', '学习时长'],
+            ['tools', '工具']
+        ];
+        const panes = {};
+        const tabBar = document.createElement('div');
+        tabBar.className = 'up-tabs';
+        TAB_DEFS.forEach(([key, label], idx) => {
+            const tab = document.createElement('button');
+            tab.className = 'up-tab' + (idx === 0 ? ' active' : '');
+            tab.setAttribute('data-tab', key);
+            tab.textContent = label;
+            tab.addEventListener('click', () => switchTab(key));
+            tabBar.appendChild(tab);
+            const pane = document.createElement('div');
+            pane.className = 'up-pane' + (idx === 0 ? ' active' : '');
+            pane.setAttribute('data-pane', key);
+            pane.style.display = idx === 0 ? 'block' : 'none';
+            panes[key] = pane;
+        });
+        function switchTab(key) {
+            Array.from(tabBar.children).forEach(b => b.classList.toggle('active', b.getAttribute('data-tab') === key));
+            Object.keys(panes).forEach(k => { panes[k].style.display = (k === key) ? 'block' : 'none'; });
+        }
+        window.__upSwitchTab = switchTab;
+
         const head = document.createElement('div');
         head.className = 'up-head';
         const title = document.createElement('span');
@@ -2177,7 +2219,8 @@
 
         elPanel.appendChild(head);
         elPanel.appendChild(elStatus);
-        elPanel.appendChild(btnExtract);
+        elPanel.appendChild(tabBar);
+        panes.answer.appendChild(btnExtract);
 
         // 词汇跟读：随机分数自动作答（主）
         const mkNum = (val, min, max, w, title, onChange) => {
@@ -2203,7 +2246,7 @@
         const dash = document.createElement('span'); dash.textContent = '-';
         const inpMax = mkNum(settings.SCORE_MAX, 0, 100, 44, '随机分数上限', v => { settings.SCORE_MAX = v; if (v < settings.SCORE_MIN) { settings.SCORE_MIN = v; inpMin.value = String(v); } });
         scoreRow.appendChild(l1); scoreRow.appendChild(inpMin); scoreRow.appendChild(dash); scoreRow.appendChild(inpMax);
-        elPanel.appendChild(scoreRow);
+        panes.oral.appendChild(scoreRow);
 
         const delayRow2 = document.createElement('div');
         delayRow2.className = 'up-row';
@@ -2213,13 +2256,13 @@
         const dash2 = document.createElement('span'); dash2.textContent = '-';
         const inpDMax = mkNum(Math.round(settings.SCORE_DELAY_MAX / 100) / 10, 0, 600, 44, '词间随机延迟上限（秒）', v => { settings.SCORE_DELAY_MAX = Math.round(v * 1000); if (v < settings.SCORE_DELAY_MIN / 1000) { settings.SCORE_DELAY_MIN = Math.round(v * 1000); inpDMin.value = String(v); } });
         delayRow2.appendChild(l2); delayRow2.appendChild(inpDMin); delayRow2.appendChild(dash2); delayRow2.appendChild(inpDMax);
-        elPanel.appendChild(delayRow2);
+        panes.oral.appendChild(delayRow2);
 
         btnScoreAll = document.createElement('button');
         updateScoreButton();
         btnScoreAll.title = '按分数区间随机给每个单词打分，词间随机等待，模拟真人节奏';
         btnScoreAll.addEventListener('click', () => { runScoreAll(); });
-        elPanel.appendChild(btnScoreAll);
+        panes.oral.appendChild(btnScoreAll);
 
         // 录音题（词汇跟读等）：语音注入自动作答（实验）
         const oralRow = document.createElement('div');
@@ -2251,13 +2294,13 @@
         });
         oralRow.appendChild(btnOralAuto);
         oralRow.appendChild(btnOralHelp);
-        elPanel.appendChild(oralRow);
+        panes.oral.appendChild(oralRow);
 
         // ===== 学习时长（原「学习时长助手」并入）=====
         const timeSec = document.createElement('div');
         timeSec.className = 'up-sec';
         timeSec.textContent = '学习时长';
-        elPanel.appendChild(timeSec);
+        panes.study.appendChild(timeSec);
 
         const timeStatRow = document.createElement('div');
         timeStatRow.className = 'up-row';
@@ -2269,7 +2312,7 @@
         elTimeStat.textContent = '00:00:00';
         timeStatRow.appendChild(timeLabel);
         timeStatRow.appendChild(elTimeStat);
-        elPanel.appendChild(timeStatRow);
+        panes.study.appendChild(timeStatRow);
 
         const kaRow = document.createElement('div');
         kaRow.className = 'up-row';
@@ -2289,7 +2332,7 @@
         const kaTrack = document.createElement('span'); kaTrack.className = 'up-track';
         kaSwitch.appendChild(kaCb); kaSwitch.appendChild(kaTrack);
         kaRow.appendChild(kaLabel); kaRow.appendChild(kaSwitch);
-        elPanel.appendChild(kaRow);
+        panes.study.appendChild(kaRow);
 
         const nextRow = document.createElement('div');
         nextRow.className = 'up-row';
@@ -2305,7 +2348,7 @@
         const nextTrack = document.createElement('span'); nextTrack.className = 'up-track';
         nextSwitch.appendChild(nextCb); nextSwitch.appendChild(nextTrack);
         nextRow.appendChild(nextLabel); nextRow.appendChild(nextSwitch);
-        elPanel.appendChild(nextRow);
+        panes.study.appendChild(nextRow);
 
         const nextIntRow = document.createElement('div');
         nextIntRow.className = 'up-row';
@@ -2323,7 +2366,7 @@
             saveSettings();
         });
         nextIntRow.appendChild(nextIntLabel); nextIntRow.appendChild(nextIntInput);
-        elPanel.appendChild(nextIntRow);
+        panes.study.appendChild(nextIntRow);
 
         const timeBtnRow = document.createElement('div');
         timeBtnRow.className = 'up-nav-row';
@@ -2345,12 +2388,12 @@
         });
         timeBtnRow.appendChild(btnPoke);
         timeBtnRow.appendChild(btnCopyHits);
-        elPanel.appendChild(timeBtnRow);
+        panes.study.appendChild(timeBtnRow);
 
         elTimeLog = document.createElement('pre');
         elTimeLog.className = 'up-time-log';
         elTimeLog.textContent = '（等待计时相关请求…）';
-        elPanel.appendChild(elTimeLog);
+        panes.study.appendChild(elTimeLog);
 
         const btnDiag = document.createElement('button');
         btnDiag.className = 'up-btn';
@@ -2407,7 +2450,8 @@
         btnIndex.addEventListener('click', gotoCourseIndex);
         // —— 按钮分组：高频在外，其余收进「更多工具」，避免面板过高 ——
         const moreBox = document.createElement('div');
-        moreBox.className = 'up-more';
+        moreBox.className = 'up-tools-list';
+        moreBox.style.display = 'block';
         const btnVocab = document.createElement('button');
         btnVocab.className = 'up-btn';
         btnVocab.textContent = '提取单词+原声（跟读题）';
@@ -2427,25 +2471,14 @@
 
         [btnVocab, btnPlayVocab, btnDiag, btnAudio, btnNext, btnCache, btnIndex].forEach(b => moreBox.appendChild(b));
 
-        const btnMore = document.createElement('button');
-        btnMore.className = 'up-btn';
-        btnMore.textContent = '更多工具 ▾';
-        btnMore.title = '页面诊断 / 下载听力音频 / 下一题(顺序) / 缓存必修清单 / 返回目录';
-        btnMore.addEventListener('click', () => {
-            const show = moreBox.style.display !== 'block';
-            moreBox.style.display = show ? 'block' : 'none';
-            btnMore.textContent = show ? '更多工具 ▴' : '更多工具 ▾';
-        });
-
         const navRow = document.createElement('div');
         navRow.className = 'up-nav-row';
         navRow.appendChild(btnReq);
-        navRow.appendChild(btnMore);
-        elPanel.appendChild(navRow);
-        elPanel.appendChild(moreBox);
+        panes.answer.appendChild(navRow);
+        panes.tools.appendChild(moreBox);
 
-        elPanel.appendChild(elPreview);
-        elPanel.appendChild(elAnswer);
+        panes.answer.appendChild(elPreview);
+        panes.answer.appendChild(elAnswer);
         // 自动复制（必修题）
         const copyRow = document.createElement('div');
         copyRow.className = 'up-row';
@@ -2470,11 +2503,12 @@
         copyRow.appendChild(copyLabel);
         copyRow.appendChild(copySwitch);
 
-        elPanel.appendChild(delayRow);
-        elPanel.appendChild(submitRow);
-        elPanel.appendChild(copyRow);
-        elPanel.appendChild(elFillBtn);
-        elPanel.appendChild(elResult);
+        panes.answer.appendChild(delayRow);
+        panes.answer.appendChild(submitRow);
+        panes.answer.appendChild(copyRow);
+        panes.answer.appendChild(elFillBtn);
+        panes.answer.appendChild(elResult);
+        ['answer','oral','study','tools'].forEach(function(k){ elPanel.appendChild(panes[k]); });
         elPanel.appendChild(foot);
         document.body.appendChild(elPanel);
         restorePos(elPanel, 'PANEL_POS');
@@ -2511,7 +2545,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v2.4.0');
+        log('U校园答题助手已启动 v2.5.0');
         try { window.__fifPcm = pcmFeed; } catch (e) {}
         installNetHooks();
         buildUI();
@@ -2529,6 +2563,7 @@
         start();
     }
 })();
+
 
 
 
