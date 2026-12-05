@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      1.9.0
-// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；新增录音题（词汇跟读等）语音生成自动作答——把每词的标准原音注入麦克风，让驰声/腾讯SOE评测引擎按原生发音打分
+// @version      2.0.0
+// @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持采样级原音注入自动作答——直接把该词标准原音写进录音器 PCM，让驰声/腾讯SOE真实评测打分
 // @author       小布
 // @match        https://*.unipus.cn/*
 // @grant        none
@@ -36,53 +36,106 @@
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) {}
     }
 
-    // ===================== 语音生成·麦克风注入（录音题核心） =====================
-    // 逆向自 U校园录音链路（question-a2d58aea.js + ufe/third/recorder/recorder.js）：
-    //   navigator.mediaDevices.getUserMedia({audio:true})
-    //     -> new AudioContext() -> createMediaStreamSource(stream)
-    //     -> Recorder(source)（scriptProcessor 采集 WAV）
-    //     -> 驰声(chivox)/腾讯SOE 评测 -> 分数写入 .practice-score
-    // 关键：录音通道在第一次录音时建立并被页面复用。所以只要第一次 getUserMedia
-    // 被本脚本接管（返回注入流），之后每一题的录音都从注入流取音频——
-    // 每题作答前把该题原音解码成 AudioBuffer，在录音真正开始时灌进注入流即可。
-    let injCtx = null;
-    let injDest = null;        // 常驻注入出口：页面录音通道固定接它
-    let armedBuffer = null;    // 待灌入的作答音频
-    let injWired = false;      // 页面录音通道是否已接到注入流
+    // ===================== 语音生成·采样级注入（录音题核心 v2） =====================
+    // 逆向自 U校园录音链路（question-a2d58aea.js + ufe/third/recorder/recorder.js + chivox.min.js）：
+    //   getUserMedia -> AudioContext.createMediaStreamSource -> createScriptProcessor(采集 PCM)
+    //     -> Worker 编码 WAV（unipus Recorder）/ chivox SDK 直传评测
+    //
+    // 关键坑（2026-12-05 实测踩到）：录音器只在「第一次录音」时创建一次，之后被页面缓存复用
+    //   （inited=true 就不再调用 getUserMedia）。所以「覆写 getUserMedia 返回注入流」只在
+    //   脚本先于第一次录音时有效；用户先手动录过一题后，录音器已经绑死真实麦克风，
+    //   注入流根本进不去 → 录到的是静音 → 评测无分（表现为只有波形、没有分数）。
+    // 正解：在 createScriptProcessor 上做「采样级替换」——把 Recorder 读到的 inputBuffer
+    //   换成我们解码好的原音 PCM。无论录音器何时创建、被复用多少次，都必然生效。
+    const pcmFeed = {
+        data: null,     // Float32Array，已重采样到页面 AudioContext 采样率
+        rate: 48000,    // 页面采样率（createScriptProcessor 时捕获）
+        cursor: 0,      // 已消费采样数
+        active: false,  // 仅在「录音中」窗口内为 true
+        nodes: 0,       // 打过补丁的 scriptProcessor 数量
+        get duration() { return this.data ? this.data.length / this.rate : 0; },
+        get consumed() { return this.cursor > 0; },
+        reset() { this.cursor = 0; this.active = false; },
+        set(buffer) {
+            let mono = toMonoFloat(buffer);
+            mono = trimSilence(mono, 0.004);
+            mono = normalizePeak(mono, 0.9);
+            const srcRate = buffer.sampleRate || 48000;
+            const dstRate = this.rate || 48000;
+            this.data = (Math.abs(srcRate - dstRate) < 1) ? mono : resampleTo(mono, srcRate, dstRate);
+            this.cursor = 0;
+            this.active = false;
+            return this.duration;
+        },
+        take(n) {
+            const out = new Float32Array(n);
+            if (!this.data) return out;
+            const remain = this.data.length - this.cursor;
+            const k = Math.min(n, Math.max(0, remain));
+            if (k > 0) out.set(this.data.subarray(this.cursor, this.cursor + k));
+            this.cursor += k;
+            return out;
+        }
+    };
 
+    function toMonoFloat(buf) {
+        const ch = buf.numberOfChannels || 1;
+        if (ch === 1) return buf.getChannelData(0).slice(0);
+        const len = buf.length;
+        const out = new Float32Array(len);
+        for (let c = 0; c < ch; c++) {
+            const d = buf.getChannelData(c);
+            for (let i = 0; i < len; i++) out[i] += d[i] / ch;
+        }
+        return out;
+    }
+    function trimSilence(data, th) {
+        if (!data || !data.length) return data;
+        th = th || 0.004;
+        let s = 0, e = data.length - 1;
+        while (s < data.length && Math.abs(data[s]) < th) s++;
+        while (e > s && Math.abs(data[e]) < th) e--;
+        if (e <= s) return data;
+        const pad = Math.floor((pcmFeed.rate || 48000) * 0.05);
+        s = Math.max(0, s - pad);
+        e = Math.min(data.length - 1, e + pad);
+        return data.subarray(s, e + 1);
+    }
+    function normalizePeak(data, target) {
+        if (!data || !data.length) return data;
+        let peak = 0;
+        for (let i = 0; i < data.length; i++) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
+        if (!peak) return data;
+        const gain = Math.min(8, (target || 0.9) / peak);
+        if (Math.abs(gain - 1) < 0.02) return data;
+        const out = new Float32Array(data.length);
+        for (let i = 0; i < data.length; i++) out[i] = Math.max(-1, Math.min(1, data[i] * gain));
+        return out;
+    }
+    function resampleTo(src, srcRate, dstRate) {
+        if (!src || !src.length || srcRate === dstRate) return src;
+        const ratio = srcRate / dstRate;
+        const len = Math.max(1, Math.floor(src.length / ratio));
+        const out = new Float32Array(len);
+        for (let i = 0; i < len; i++) {
+            const pos = i * ratio;
+            const i0 = Math.floor(pos);
+            const i1 = Math.min(src.length - 1, i0 + 1);
+            const frac = pos - i0;
+            out[i] = src[i0] * (1 - frac) + src[i1] * frac;
+        }
+        return out;
+    }
+
+    let injCtx = null;
     function ensureCtx() {
         if (!injCtx) {
             const AC = window.AudioContext || window.webkitAudioContext;
             if (!AC) return null;
             injCtx = new AC();
-            try {   // 静音振荡器保活，避免上下文被浏览器挂起
-                const osc = injCtx.createOscillator();
-                const g = injCtx.createGain();
-                g.gain.value = 0;
-                osc.connect(g); g.connect(injCtx.destination);
-                osc.start();
-            } catch (e) {}
         }
         if (injCtx.state === 'suspended') { try { injCtx.resume(); } catch (e) {} }
         return injCtx;
-    }
-    function armAudio(buf) { armedBuffer = buf; }
-    function playArmedIntoDest() {
-        if (!injDest || !armedBuffer) return 0;
-        const ctx = ensureCtx();
-        if (!ctx) return 0;
-        try { ctx.resume(); } catch (e) {}
-        try {
-            const src = ctx.createBufferSource();
-            src.buffer = armedBuffer;
-            src.connect(injDest);
-            try {   // 同时静音接扬声器，保证时钟推进
-                const g = ctx.createGain(); g.gain.value = 0;
-                src.connect(g); g.connect(ctx.destination);
-            } catch (e) {}
-            src.start(0);
-            return armedBuffer.duration;
-        } catch (e) { log('注入播放失败:', e && e.message); return 0; }
     }
     function fetchArrayBuffer(url) {
         return fetch(url, { credentials: 'include' }).then(r => {
@@ -92,21 +145,14 @@
     }
     function decodeAudio(ctx, ab) {
         return new Promise((resolve, reject) => {
-            const p = ctx.decodeAudioData(ab.slice(0), resolve, reject);
-            if (p && typeof p.then === 'function') p.then(resolve, reject);
+            try {
+                const p = ctx.decodeAudioData(ab.slice(0), resolve, reject);
+                if (p && typeof p.then === 'function') p.then(resolve, reject);
+            } catch (e) { reject(e); }
         });
     }
-    function padBuffer(ctx, buf, headMs, tailMs) {
-        const sr = buf.sampleRate;
-        const head = Math.floor((headMs || 0) / 1000 * sr);
-        const tail = Math.floor((tailMs || 0) / 1000 * sr);
-        if (head <= 0 && tail <= 0) return buf;
-        const out = ctx.createBuffer(buf.numberOfChannels, buf.length + head + tail, sr);
-        for (let c = 0; c < buf.numberOfChannels; c++) out.getChannelData(c).set(buf.getChannelData(c), head);
-        return out;
-    }
     function waitForU(fn, timeout, interval) {
-        timeout = timeout || 4000; interval = interval || 120;
+        timeout = timeout || 4000; interval = interval || 100;
         return new Promise(resolve => {
             const end = Date.now() + timeout;
             (function loop() {
@@ -119,46 +165,119 @@
         });
     }
 
+    /**
+     * 生成「被录音器调用时就换成原音 PCM」的 onaudioprocess 包装。
+     * 采样按「真正被读取」才推进（getChannelData 懒取值），避免录音器未开录时空转吃掉音频。
+     */
+    function makePcmWrapper(node, fn) {
+        return function (e) {
+            if (pcmFeed.active && pcmFeed.data) {
+                try {
+                    const ib = e && e.inputBuffer;
+                    const n = (ib && ib.length) || node.bufferSize || 4096;
+                    const chs = (ib && ib.numberOfChannels) || 1;
+                    const sr = (ib && ib.sampleRate) || pcmFeed.rate;
+                    let taken = null;
+                    const fake = {
+                        type: 'audioprocess',
+                        inputBuffer: {
+                            length: n,
+                            numberOfChannels: chs,
+                            sampleRate: sr,
+                            duration: n / sr,
+                            getChannelData: function () {
+                                if (!taken) taken = pcmFeed.take(n);
+                                return taken;
+                            }
+                        },
+                        outputBuffer: e && e.outputBuffer,
+                        playbackTime: e && e.playbackTime
+                    };
+                    return fn.call(this, fake);
+                } catch (err) {
+                    log('PCM 替换异常，回退原始输入:', err && err.message);
+                }
+            }
+            return fn.call(this, e);
+        };
+    }
+
+    /**
+     * 给所有 AudioContext 的 createScriptProcessor 打补丁：
+     * 录音器把 onaudioprocess 赋上来时，包一层——录音窗口内把 inputBuffer 换成原音 PCM。
+     * 采样按「真正被读取」才推进（getChannelData 懒取值），避免空转吃掉音频。
+     */
+    function installPcmHook() {
+        const protos = [];
+        try { if (window.AudioContext && window.AudioContext.prototype) protos.push(window.AudioContext.prototype); } catch (e) {}
+        try {
+            if (window.webkitAudioContext && window.webkitAudioContext.prototype &&
+                protos.indexOf(window.webkitAudioContext.prototype) < 0) protos.push(window.webkitAudioContext.prototype);
+        } catch (e) {}
+        let installed = 0;
+        protos.forEach(proto => {
+            const orig = proto.createScriptProcessor || proto.createJavaScriptNode;
+            if (!orig || orig.__fifPcmPatched) return;
+            const patched = function (bufferSize, inputChannels, outputChannels) {
+                const node = orig.call(this, bufferSize || 4096, inputChannels, outputChannels);
+                try { if (this && this.sampleRate) pcmFeed.rate = this.sampleRate; } catch (e) {}
+                let real = null;
+                try {
+                    Object.defineProperty(node, 'onaudioprocess', {
+                        configurable: true,
+                        enumerable: true,
+                        get() { return real; },
+                        set(fn) {
+                            if (typeof fn !== 'function') { real = fn; return; }
+                            real = makePcmWrapper(node, fn);
+                            real.__fifWrapped = true;
+                        }
+                    });
+                    pcmFeed.nodes++;
+                    // 兜底：万一浏览器不允许在实例上定义访问器，页面赋值会落到原型 setter，
+                    // 这里在下个任务里检查一次并补包（已包过的跳过，避免双重替换）
+                    setTimeout(function () {
+                        try {
+                            const cur = node.onaudioprocess;
+                            if (typeof cur === 'function' && !cur.__fifWrapped) {
+                                const w = makePcmWrapper(node, cur);
+                                w.__fifWrapped = true;
+                                node.onaudioprocess = w;
+                                log('PCM 钩子以兜底方式挂载成功');
+                            }
+                        } catch (e) {}
+                    }, 0);
+                } catch (err) {
+                    log('PCM 钩子安装失败（该节点将使用真实麦克风）:', err && err.message);
+                }
+                return node;
+            };
+            patched.__fifPcmPatched = true;
+            try { proto.createScriptProcessor = patched; installed++; } catch (e) {}
+            try { if (proto.createJavaScriptNode) proto.createJavaScriptNode = patched; } catch (e) {}
+        });
+        log('PCM 注入钩子就绪：覆盖 ' + installed + ' 个 AudioContext 实现');
+    }
+
+    // 捕获页面播放过的音频地址（原音兜底）
     const liveAudioUrls = [];
     function noteAudioUrl(u) {
         if (!u || typeof u !== 'string' || /^(data|blob):/i.test(u)) return;
-        if (liveAudioUrls[liveAudioUrls.length - 1] === u) return;
-        liveAudioUrls.push(u.replace(/&amp;/g, '&'));
+        const clean = u.replace(/&amp;/g, '&');
+        if (liveAudioUrls[liveAudioUrls.length - 1] === clean) return;
+        liveAudioUrls.push(clean);
         if (liveAudioUrls.length > 100) liveAudioUrls.shift();
     }
-    function installMicHook() {
-        // 接管 getUserMedia：仅在「已生成作答音频」时接管（保证手动录音不受影响）
-        const md = navigator.mediaDevices;
-        if (md && typeof md.getUserMedia === 'function') {
-            const orig = md.getUserMedia.bind(md);
-            md.getUserMedia = function (constraints) {
-                if (settings.INJECT_ENABLED && armedBuffer) {
-                    try {
-                        const ctx = ensureCtx();
-                        if (ctx) {
-                            try { ctx.resume(); } catch (e) {}
-                            if (!injDest) injDest = ctx.createMediaStreamDestination();
-                            injWired = true;
-                            log('录音通道已接入注入流（麦克风 → 生成语音）');
-                            return Promise.resolve(injDest.stream);
-                        }
-                    } catch (e) { log('注入接管失败，回退真实麦克风:', e && e.message); }
-                }
-                return orig(constraints);
-            };
-        }
-        // 捕获页面播放的音频地址（找原音兜底）
+    function installAudioUrlHook() {
         try {
             const proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
-            if (proto && proto.play) {
-                const op = proto.play;
-                proto.play = function () {
-                    try { noteAudioUrl(this.currentSrc || this.src); } catch (e) {}
-                    return op.apply(this, arguments);
-                };
-            }
+            if (!proto || !proto.play) return;
+            const op = proto.play;
+            proto.play = function () {
+                try { noteAudioUrl(this.currentSrc || this.src); } catch (e) {}
+                return op.apply(this, arguments);
+            };
         } catch (e) {}
-        log('麦克风注入钩子已就绪（仅在生成作答音频后接管）');
     }
 
     // ===================== 录音题（词汇跟读等）自动作答 =====================
@@ -183,6 +302,13 @@
         }
         return null;
     }
+    function absUrl(u) {
+        if (!u) return '';
+        u = String(u).replace(/&amp;/g, '&');
+        if (/^\/\//.test(u)) return location.protocol + u;
+        if (/^\//.test(u)) return location.origin + u;
+        return u;
+    }
 
     function getActiveSlide() {
         let s = document.querySelector('.swiper-vocabulary-slide.swiper-slide-active');
@@ -197,29 +323,34 @@
     function getActiveVocab() {
         const slide = getActiveSlide();
         if (!slide) return null;
-        const wordEl = slide.querySelector('.vocWord') || slide.querySelector('.question-vocabulary-base');
+        const baseEl = slide.querySelector('.question-vocabulary-base');
+        const wordEl = (baseEl && (baseEl.querySelector('.vocWord') || baseEl)) || slide.querySelector('.vocWord');
         const word = wordEl ? (wordEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+        // 原音地址：优先单词卡自己的 audio → React props.sound → 本页任一 audio → 最近播放地址
         let sound = '';
-        const a = slide.querySelector('audio');
-        if (a) sound = (a.getAttribute('src') || a.src || '').replace(/&amp;/g, '&');
+        const wordAudio = (baseEl && (baseEl.querySelector('audio') || baseEl.querySelector('.sound audio'))) || slide.querySelector('.sound audio');
+        if (wordAudio) sound = wordAudio.getAttribute('src') || wordAudio.src || '';
+        if (!sound && baseEl) {
+            const p = findPropsUp(baseEl, pr => typeof pr.sound === 'string' && pr.sound.length > 4);
+            if (p) sound = p.sound;
+        }
         if (!sound) {
-            const holder = slide.querySelector('.question-vocabulary-base') || slide;
-            const p = findPropsUp(holder, pr => typeof pr.sound === 'string' && pr.sound.length > 4);
-            if (p) sound = String(p.sound).replace(/&amp;/g, '&');
+            const any = slide.querySelector('audio');
+            if (any) sound = any.getAttribute('src') || any.src || '';
         }
         if (!sound && liveAudioUrls.length) sound = liveAudioUrls[liveAudioUrls.length - 1];
+        sound = absUrl(sound);
         const rec = slide.querySelector('.practice-recorder .ucomp-recorder') || slide.querySelector('.ucomp-recorder');
-        const scoreEl = slide.querySelector('.practice-score .score-wrapper .score')
-            || slide.querySelector('.question-vocabulary-practice-score .score-wrapper .score');
+        const scoreEl = slide.querySelector('.practice-score .score-wrapper .score');
         const nextBtn = document.querySelector('.question-vocabulary .action.next');
         const totalEl = document.querySelector('.question-vocabulary .ratio span:nth-child(2)');
         const total = totalEl ? (parseInt((totalEl.textContent || '').replace(/\D/g, ''), 10) || 0) : 0;
-        return { slide, word, sound, rec, scoreEl, nextBtn, total };
+        return { slide, baseEl, word, sound, rec, scoreEl, nextBtn, total };
     }
 
     function recIsRecording(rec) { return !!(rec && rec.querySelector('.recordCircle')); }
-    function recIdleBtn(rec) { return rec ? rec.querySelector('.button-record') : null; }
-    function recStopTarget(rec) { const c = rec && rec.querySelector('.recordCircle'); return c || recIdleBtn(rec); }
+    function recIdleBtn(rec) { return rec ? (rec.querySelector('.button-record') || rec.querySelector('.record-fill-icon')) : null; }
+    function recStopTarget(rec) { return (rec && rec.querySelector('.recordCircle')) || recIdleBtn(rec); }
     function readScoreNum(el) {
         if (!el) return NaN;
         const n = parseFloat((el.textContent || '').trim());
@@ -233,47 +364,56 @@
             const has = readScoreNum(v.slide.querySelector('.practice-score .score-wrapper .score'));
             if (!isNaN(has)) { log(head, '已有分数', has, '跳过'); elStatus.textContent = head + ' 已有分数 ' + has + '，跳过'; return has; }
         }
-        // 1) 生成作答音频（该词原音）
-        let buf = null;
+        // 1) 生成作答 PCM
+        let dur = 0, hasAudio = false;
         if (v.sound) {
             try {
                 const ab = await fetchArrayBuffer(v.sound);
                 const ctx = ensureCtx();
-                buf = await decodeAudio(ctx, ab);
-                buf = padBuffer(ctx, buf, settings.ORAL_HEAD_PAD_MS, settings.ORAL_TAIL_PAD_MS);
-                log(head, '已生成作答音频(原音)', buf.duration.toFixed(2) + 's');
-            } catch (e) { log(head, '原音加载失败:', e && e.message); }
+                const buf = await decodeAudio(ctx, ab);
+                dur = pcmFeed.set(buf);
+                hasAudio = dur > 0.05;
+                log(head, '已生成作答音频', dur.toFixed(2) + 's', '页面采样率 ' + pcmFeed.rate + 'Hz');
+            } catch (e) { log(head, '原音加载失败:', e && e.message, v.sound); }
         }
-        if (!buf) elStatus.textContent = head + '：无原音可用，本次走真实麦克风';
-        armAudio(buf);   // 先 arm：第一次录音时 getUserMedia 才会被接管成注入流
+        if (!hasAudio) {
+            elStatus.textContent = head + '：没有取到原音，本题跳过（不做静音录音）';
+            log(head, '无原音，跳过');
+            return null;
+        }
         // 2) 点开始录音
         const idle = recIdleBtn(v.rec);
         if (!idle) { log(head, '未找到录音按钮'); return null; }
+        pcmFeed.reset();
         idle.click();
-        // 3) 等录音真正开始（出现录音中的圆环）
-        const started = await waitForU(() => recIsRecording(v.rec), 6000, 100);
-        if (!started) { log(head, '录音未能启动（检查是否弹了麦克风授权）'); return null; }
-        // 4) 灌入生成语音
-        let dur = 9;   // 未注入时按平台 recordTime≈10s 等待
-        if (buf) dur = playArmedIntoDest();
-        // 5) 播完即停（平台到 recordTime 也会自动停）
-        const hardStop = (dur + settings.ORAL_STOP_MARGIN_MS / 1000) * 1000;
+        const started = await waitForU(() => recIsRecording(v.rec), 6000, 80);
+        if (!started) { log(head, '录音未能启动（可能弹了麦克风授权或录音按钮被禁用）'); return null; }
+        // 3) 录音窗口内灌注 PCM
+        pcmFeed.active = true;
         const t0 = Date.now();
-        while (Date.now() - t0 < hardStop + 3000) {
+        const need = dur * 1000 + settings.ORAL_STOP_MARGIN_MS;
+        while (Date.now() - t0 < need + 3000 && !oralStop) {
             if (!recIsRecording(v.rec)) break;
-            if (Date.now() - t0 >= hardStop) break;
-            if (oralStop) break;
-            await new Promise(r => setTimeout(r, 120));
+            if (Date.now() - t0 >= need) break;
+            await new Promise(r => setTimeout(r, 100));
         }
-        if (recIsRecording(v.rec)) { const t = recStopTarget(v.rec); if (t) { try { t.click(); } catch (e) {} } }
-        // 6) 等评测分数
+        pcmFeed.active = false;
+        if (!pcmFeed.consumed) log(head, '警告：PCM 未被录音器读取——录音器不是用 createScriptProcessor 实现的，需要刷新页面让钩子先生效');
+        // 4) 停止录音
+        if (recIsRecording(v.rec)) {
+            const t = recStopTarget(v.rec);
+            if (t) { try { t.click(); } catch (e) {} }
+        }
+        // 5) 等评测分数
         const t1 = Date.now();
         while (Date.now() - t1 < settings.ORAL_MAX_WAIT_SCORE_MS && !oralStop) {
-            const cur = getActiveVocab() || v;
-            const n = readScoreNum(cur.scoreEl || (v.slide && v.slide.querySelector('.practice-score .score-wrapper .score')));
+            const n = readScoreNum(v.slide.querySelector('.practice-score .score-wrapper .score'));
             if (!isNaN(n)) { log(head, '得分:', n); elStatus.textContent = head + ' 得分 ' + n; return n; }
-            if (v.slide.querySelector('.practice-score-done')) { log(head, '已作答（回放可用，分数未渲染）'); return 0; }
-            await new Promise(r => setTimeout(r, 300));
+            if (v.slide.querySelector('.practice-score-done')) {
+                log(head, '已上传但无分数（多为录音无声或评测服务异常）');
+                break;
+            }
+            await new Promise(r => setTimeout(r, 250));
         }
         log(head, '未取到分数');
         return null;
@@ -281,7 +421,7 @@
 
     async function runOralAuto() {
         if (oralRunning) { log('录音自动作答已在运行'); return; }
-        ensureCtx();   // 借用户点击手势解锁音频上下文
+        ensureCtx();
         oralRunning = true; oralStop = false;
         updateOralButtons();
         let done = 0, fail = 0;
@@ -292,17 +432,18 @@
                 const sc = await answerOneVocab(v, done + fail + 1, v.total);
                 if (sc == null) fail++; else done++;
                 if (oralStop) break;
-                // 答完当前词再前进；没有可点的「下一个」说明已到最后一词
                 if (v.nextBtn && !v.nextBtn.classList.contains('disabled')) {
                     v.nextBtn.click();
                     await new Promise(r => setTimeout(r, 900));
                 } else break;
             }
-            elStatus.textContent = '录音自动作答结束：出分 ' + done + '，未取到分 ' + fail;
-            log('录音自动作答结束: 出分', done, '未取到分', fail);
+            elStatus.textContent = '录音自动作答结束：出分 ' + done + '，未取到分 ' + fail
+                + '｜PCM节点 ' + pcmFeed.nodes + '，采样率 ' + pcmFeed.rate;
+            log('录音自动作答结束: 出分', done, '未取到分', fail, 'PCM节点', pcmFeed.nodes);
         } catch (e) {
             log('录音自动作答异常:', e && e.message);
         } finally {
+            pcmFeed.active = false;
             oralRunning = false; oralStop = false;
             updateOralButtons();
         }
@@ -311,9 +452,9 @@
     let btnOralAuto = null;
     function updateOralButtons() {
         if (!btnOralAuto) return;
-        btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音题·语音注入自动作答';
+        btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音题·原音注入自动作答';
         btnOralAuto.className = 'up-btn ' + (oralRunning ? 'up-stop' : 'up-green');
-        btnOralAuto.title = '逐词：生成该词原音 → 注入麦克风 → 平台自动评测打分 → 下一词';
+        btnOralAuto.title = '逐词：解码该词原音 → 采样级注入录音器 → 平台真实评测打分 → 下一词';
     }
 
     // ===================== 工具 =====================
@@ -1731,13 +1872,21 @@
         });
         const btnOralHelp = document.createElement('button');
         btnOralHelp.className = 'up-btn';
-        btnOralHelp.textContent = '录音题说明';
-        btnOralHelp.title = '进入词汇跟读题后使用；注入仅在生成作答音频后接管麦克风，不影响手动录音';
+        btnOralHelp.textContent = '录音题诊断';
+        btnOralHelp.title = '检查当前词的原音地址、PCM 注入钩子是否就绪';
         btnOralHelp.addEventListener('click', () => {
             const v = getActiveVocab();
-            elStatus.textContent = v
-                ? ('当前词「' + (v.word || '?') + '」原音' + (v.sound ? '已找到' : '未找到') + (v.total ? ('，共 ' + v.total + ' 词') : '') + '。点「录音题·语音注入自动作答」开始')
-                : '当前页面不是词汇跟读题（未找到单词卡片）';
+            const parts = [];
+            parts.push(v ? ('当前词「' + (v.word || '?') + '」') : '当前页面不是词汇跟读题');
+            if (v) {
+                parts.push('原音' + (v.sound ? '已找到' : '未找到'));
+                if (v.total) parts.push('共 ' + v.total + ' 词');
+            }
+            parts.push('PCM钩子节点 ' + pcmFeed.nodes);
+            parts.push('采样率 ' + pcmFeed.rate + 'Hz');
+            if (v && v.sound) parts.push('地址 ' + v.sound.slice(0, 60));
+            elStatus.textContent = parts.join('｜');
+            log('诊断:', parts.join(' | '));
         });
         oralRow.appendChild(btnOralAuto);
         oralRow.appendChild(btnOralHelp);
@@ -1894,14 +2043,15 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v1.9.0');
+        log('U校园答题助手已启动 v2.0.0');
         buildUI();
         // 尝试提前建音频上下文；真正的解锁仍依赖一次用户手势（面板按钮点击）
         try { ensureCtx(); } catch (e) {}
     }
 
-    // document-start 先装钩子（录音注入、音频地址捕获），UI 等 DOM 就绪再挂
-    installMicHook();
+    // document-start 先装钩子（采样级注入、音频地址捕获），UI 等 DOM 就绪再挂
+    installPcmHook();
+    installAudioUrlHook();
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', start);
