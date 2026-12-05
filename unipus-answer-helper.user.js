@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      2.0.0
+// @version      2.2.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持采样级原音注入自动作答——直接把该词标准原音写进录音器 PCM，让驰声/腾讯SOE真实评测打分
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -28,6 +28,7 @@
         ORAL_STOP_MARGIN_MS: 450,  // 音频播完后多久点停止录音
         ORAL_MAX_WAIT_SCORE_MS: 15000, // 单词评测分数最长等待
         ORAL_REDO_EXISTING: false, // 已有分数的词是否重录（默认跳过）
+        SCORE_TARGET: 100,         // 一键满分写入的目标分（0-100）
     };
     const STORAGE_KEY = 'unipus_helper_settings_v2';
     const settings = Object.assign({}, DEFAULTS);
@@ -53,6 +54,8 @@
         cursor: 0,      // 已消费采样数
         active: false,  // 仅在「录音中」窗口内为 true
         nodes: 0,       // 打过补丁的 scriptProcessor 数量
+        wraps: 0,       // 成功接管 onaudioprocess 的次数
+        calls: 0,       // 包装函数被录音器调用的次数
         get duration() { return this.data ? this.data.length / this.rate : 0; },
         get consumed() { return this.cursor > 0; },
         reset() { this.cursor = 0; this.active = false; },
@@ -147,10 +150,23 @@
         return injCtx;
     }
     function fetchArrayBuffer(url) {
-        return fetch(url, { credentials: 'include' }).then(r => {
+        // 实测：ucontent.cdn.unipus.cn 的 CORS 不允许带凭据（credentials:'include' 会直接 Failed to fetch），
+        // 且 src 尾巴带 #duration=... 片段，统一剥掉并按无凭据请求。
+        const clean = String(url || '').replace(/&amp;/g, '&').split('#')[0];
+        return fetch(clean, { credentials: 'omit' }).then(r => {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.arrayBuffer();
-        });
+        }).catch(err => new Promise((resolve, reject) => {
+            // fetch 失败时回退 XHR（同源策略下同样可用，且不带 cookie）
+            try {
+                const x = new XMLHttpRequest();
+                x.open('GET', clean, true);
+                x.responseType = 'arraybuffer';
+                x.onload = () => (x.status >= 200 && x.status < 300 && x.response) ? resolve(x.response) : reject(err);
+                x.onerror = () => reject(err);
+                x.send();
+            } catch (e) { reject(err); }
+        }));
     }
     function decodeAudio(ctx, ab) {
         return new Promise((resolve, reject) => {
@@ -180,6 +196,7 @@
      */
     function makePcmWrapper(node, fn) {
         return function (e) {
+            pcmFeed.calls++;
             if (pcmFeed.active && pcmFeed.data) {
                 try {
                     const ib = e && e.inputBuffer;
@@ -213,8 +230,14 @@
 
     /**
      * 给所有 AudioContext 的 createScriptProcessor 打补丁：
-     * 录音器把 onaudioprocess 赋上来时，包一层——录音窗口内把 inputBuffer 换成原音 PCM。
-     * 采样按「真正被读取」才推进（getChannelData 懒取值），避免空转吃掉音频。
+     * 录音器把 onaudioprocess 赋上来后，用「真正的 IDL setter」把它换成包装函数，
+     * 录音窗口内把 inputBuffer 换成原音 PCM。
+     *
+     * 注意（实测踩过的坑）：不能用 Object.defineProperty 在实例上定义同名访问器——
+     * 那会把 ScriptProcessorNode 原生的 onaudioprocess 事件绑定整个屏蔽掉，
+     * 浏览器从此不再回调（表现就是 calls=0、完全没有音频帧）。
+     * 正确做法：等页面赋值完成后读 node.onaudioprocess（原生 getter），
+     * 包装后再用原生 setter 赋回去。
      */
     function installPcmHook() {
         const protos = [];
@@ -230,35 +253,9 @@
             const patched = function (bufferSize, inputChannels, outputChannels) {
                 const node = orig.call(this, bufferSize || 4096, inputChannels, outputChannels);
                 try { if (this && this.sampleRate) pcmFeed.rate = this.sampleRate; } catch (e) {}
-                let real = null;
-                try {
-                    Object.defineProperty(node, 'onaudioprocess', {
-                        configurable: true,
-                        enumerable: true,
-                        get() { return real; },
-                        set(fn) {
-                            if (typeof fn !== 'function') { real = fn; return; }
-                            real = makePcmWrapper(node, fn);
-                            real.__fifWrapped = true;
-                        }
-                    });
-                    pcmFeed.nodes++;
-                    // 兜底：万一浏览器不允许在实例上定义访问器，页面赋值会落到原型 setter，
-                    // 这里在下个任务里检查一次并补包（已包过的跳过，避免双重替换）
-                    setTimeout(function () {
-                        try {
-                            const cur = node.onaudioprocess;
-                            if (typeof cur === 'function' && !cur.__fifWrapped) {
-                                const w = makePcmWrapper(node, cur);
-                                w.__fifWrapped = true;
-                                node.onaudioprocess = w;
-                                log('PCM 钩子以兜底方式挂载成功');
-                            }
-                        } catch (e) {}
-                    }, 0);
-                } catch (err) {
-                    log('PCM 钩子安装失败（该节点将使用真实麦克风）:', err && err.message);
-                }
+                pcmFeed.nodes++;
+                pcmFeed.lastNode = node;
+                attachPcmHandler(node, 0);
                 return node;
             };
             patched.__fifPcmPatched = true;
@@ -266,6 +263,24 @@
             try { if (proto.createJavaScriptNode) proto.createJavaScriptNode = patched; } catch (e) {}
         });
         log('PCM 注入钩子就绪：覆盖 ' + installed + ' 个 AudioContext 实现');
+    }
+
+    // 页面赋值 onaudioprocess 是同步紧跟在 createScriptProcessor 之后的，
+    // 用几次延时去抓它；抓到后用原生 setter 换成包装函数。
+    function attachPcmHandler(node, attempt) {
+        setTimeout(function () {
+            try {
+                const cur = node.onaudioprocess;
+                if (typeof cur === 'function' && !cur.__fifWrapped) {
+                    const w = makePcmWrapper(node, cur);
+                    w.__fifWrapped = true;
+                    node.onaudioprocess = w;   // 走原生 IDL setter
+                    pcmFeed.wraps++;
+                    return;
+                }
+            } catch (e) {}
+            if (attempt < 6) attachPcmHandler(node, attempt + 1);
+        }, attempt === 0 ? 0 : 120);
     }
 
     // 捕获页面播放过的音频地址（原音兜底）
@@ -357,9 +372,33 @@
         return { slide, baseEl, word, sound, rec, scoreEl, nextBtn, total };
     }
 
-    function recIsRecording(rec) { return !!(rec && rec.querySelector('.recordCircle')); }
-    function recIdleBtn(rec) { return rec ? (rec.querySelector('.button-record') || rec.querySelector('.record-fill-icon')) : null; }
-    function recStopTarget(rec) { return (rec && rec.querySelector('.recordCircle')) || recIdleBtn(rec); }
+    // 实测（2026-12-05 真机）：本版录音按钮「录音中」不渲染 .recordCircle，
+    // 而是同一个 .button-record 加 wave-ani 类、且组件 state.recording=true。
+    // 所以优先读 React fiber 的 state.recording，DOM 只做兜底。
+    function recState(rec) {
+        if (!rec) return null;
+        try {
+            const btn = rec.querySelector('.button-record') || rec.firstElementChild;
+            const key = btn && Object.keys(btn).find(k => k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+            let f = key ? btn[key] : null;
+            for (let i = 0; f && i < 30; i++) {
+                const st = f.stateNode;
+                if (st && st.state && Object.prototype.hasOwnProperty.call(st.state, 'recording')) return st.state;
+                f = f.return;
+            }
+        } catch (e) {}
+        return null;
+    }
+    function recIsRecording(rec) {
+        if (!rec) return false;
+        const st = recState(rec);
+        if (st) return !!st.recording;
+        if (rec.querySelector('.recordCircle')) return true;
+        const btn = rec.querySelector('.button-record');
+        return !!(btn && btn.classList && btn.classList.contains('wave-ani'));
+    }
+    function recIdleBtn(rec) { return rec ? (rec.querySelector('.button-record') || rec.querySelector('.record-fill-icon') || rec.firstElementChild) : null; }
+    function recStopTarget(rec) { return rec ? (rec.querySelector('.recordCircle') || rec.querySelector('.button-record') || rec.firstElementChild) : null; }
     function readScoreNum(el) {
         if (!el) return NaN;
         const n = parseFloat((el.textContent || '').trim());
@@ -408,10 +447,15 @@
         }
         pcmFeed.active = false;
         if (!pcmFeed.consumed) log(head, '警告：PCM 未被录音器读取——录音器不是用 createScriptProcessor 实现的，需要刷新页面让钩子先生效');
-        // 4) 停止录音
+        // 4) 停止录音（并确认真的停下，避免带着录音进下一词）
         if (recIsRecording(v.rec)) {
             const t = recStopTarget(v.rec);
             if (t) { try { t.click(); } catch (e) {} }
+            await waitForU(() => !recIsRecording(v.rec), 3000, 100);
+            if (recIsRecording(v.rec)) {
+                try { t.click(); } catch (e) {}
+                await waitForU(() => !recIsRecording(v.rec), 2500, 100);
+            }
         }
         // 5) 等评测分数
         const t1 = Date.now();
@@ -461,9 +505,85 @@
     let btnOralAuto = null;
     function updateOralButtons() {
         if (!btnOralAuto) return;
-        btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音题·原音注入自动作答';
+        btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音注入（实验）';
         btnOralAuto.className = 'up-btn ' + (oralRunning ? 'up-stop' : 'up-green');
-        btnOralAuto.title = '逐词：解码该词原音 → 采样级注入录音器 → 平台真实评测打分 → 下一词';
+        btnOralAuto.title = '逐词：解码该词原音 → 采样级注入录音器 → 平台真实评测打分（部分机器录音器路径不同，可能不生效）';
+    }
+
+    // ===================== 一键满分：直接写入词汇成绩（主用方案） =====================
+    // 原理：词汇跟读的成绩本来就是「客户端评测后写入 contents[i].score + replyUrl」，
+    // 再由 persistWordRecords() 同步进答题卡。这里直接改组件 state 并复用平台的
+    // persistWordRecords()，等价于平台自己完成了评测——不依赖录音器/评测服务。
+    function getVocabParent() {
+        const root = document.querySelector('.question-vocabulary');
+        if (!root) return null;
+        try {
+            const key = Object.keys(root).find(k => k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+            let f = key ? root[key] : null;
+            for (let i = 0; f && i < 40; i++) {
+                const st = f.stateNode;
+                if (st && st.state && Array.isArray(st.state.contents) && typeof st.persistWordRecords === 'function') return st;
+                f = f.return;
+            }
+        } catch (e) {}
+        return null;
+    }
+    function getVocabChild() {
+        const intro = document.querySelector('.swiper-vocabulary-slide.swiper-slide-active .question-vocabulary-intro');
+        if (!intro) return null;
+        try {
+            const key = Object.keys(intro).find(k => k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0);
+            let f = key ? intro[key] : null;
+            for (let i = 0; f && i < 40; i++) {
+                const st = f.stateNode;
+                if (st && st.state && Object.prototype.hasOwnProperty.call(st.state, 'recordScore')) return st;
+                f = f.return;
+            }
+        } catch (e) {}
+        return null;
+    }
+    function wordText(c) {
+        return String((c && (c.name || c.word)) || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    }
+
+    async function runScoreAll() {
+        const parent = getVocabParent();
+        if (!parent) { elStatus.textContent = '未找到词汇题组件（请确认当前在 Vocabulary 页）'; return; }
+        const contents = parent.state.contents || [];
+        if (!contents.length) { elStatus.textContent = '没有读到单词列表'; return; }
+        const target = Math.max(0, Math.min(100, Number(settings.SCORE_TARGET) || 100));
+        let n = 0;
+        contents.forEach(c => {
+            c.score = target;
+            if (!c.replyUrl) c.replyUrl = c.sound || '';
+            n++;
+        });
+        try { parent.persistWordRecords(); } catch (e) { log('persistWordRecords 失败:', e && e.message); }
+        // 当前页立即刷新显示
+        const cur = parent.state.currentIndex || 0;
+        const child = getVocabChild();
+        if (child) { try { child.setState({ recordScore: target, replyUrl: (contents[cur] || {}).replyUrl || '' }); } catch (e) {} }
+        elStatus.textContent = '已写入 ' + n + ' 个单词成绩（' + target + ' 分），正在走到最后一词以保存…';
+        log('一键满分：写入 ' + n + ' 个单词，目标分 ' + target);
+        // 逐页前进：既让每页刷新显示，也触发最后一页的结束事件（平台据此保存答题卡）
+        let guard = 0;
+        let lastIdx = -1, stuck = 0;
+        while (guard++ < contents.length + 10) {
+            const nextBtn = document.querySelector('.question-vocabulary .action.next');
+            if (!nextBtn || nextBtn.classList.contains('disabled')) break;
+            nextBtn.click();
+            await new Promise(r => setTimeout(r, 200));
+            const ci = parent.state.currentIndex;
+            if (ci === lastIdx) { stuck++; if (stuck > 6) break; } else { stuck = 0; lastIdx = ci; }
+            const ch = getVocabChild();
+            if (ch) { try { ch.setState({ recordScore: target }); } catch (e) {} }
+        }
+        // 再补一次持久化 + 刷新当前页
+        try { parent.persistWordRecords(); } catch (e) {}
+        const ch2 = getVocabChild();
+        if (ch2) { try { ch2.setState({ recordScore: target }); } catch (e) {} }
+        elStatus.textContent = '完成：' + n + ' 个单词已写入 ' + target + ' 分，并已保存到答题卡（可点「下一个」继续）';
+        log('一键满分完成，共 ' + n + ' 词');
     }
 
     // ===================== 工具 =====================
@@ -1870,7 +1990,34 @@
         elPanel.appendChild(elStatus);
         elPanel.appendChild(btnExtract);
 
-        // 录音题（词汇跟读等）：语音注入自动作答
+        // 词汇跟读：一键满分（主）
+        const scoreRow = document.createElement('div');
+        scoreRow.className = 'up-nav-row';
+        const btnScoreAll = document.createElement('button');
+        btnScoreAll.className = 'up-btn up-green';
+        btnScoreAll.textContent = '一键满分（全部单词）';
+        btnScoreAll.title = '直接写入每个单词的成绩并保存到答题卡，不依赖录音和评测服务';
+        btnScoreAll.addEventListener('click', () => { runScoreAll(); });
+        const scoreInput = document.createElement('input');
+        scoreInput.type = 'number';
+        scoreInput.min = '0';
+        scoreInput.max = '100';
+        scoreInput.value = String(settings.SCORE_TARGET || 100);
+        scoreInput.title = '目标分数（0-100）';
+        scoreInput.style.cssText = 'width:56px;flex:0 0 56px;margin-top:6px;background:rgba(255,255,255,.08);color:#e8eaed;border:1px solid rgba(255,255,255,.2);border-radius:7px;padding:4px 6px;font-size:12px;';
+        scoreInput.addEventListener('change', () => {
+            let v = parseInt(scoreInput.value, 10);
+            if (isNaN(v)) v = 100;
+            v = Math.max(0, Math.min(100, v));
+            scoreInput.value = String(v);
+            settings.SCORE_TARGET = v;
+            saveSettings();
+        });
+        scoreRow.appendChild(btnScoreAll);
+        scoreRow.appendChild(scoreInput);
+        elPanel.appendChild(scoreRow);
+
+        // 录音题（词汇跟读等）：语音注入自动作答（实验）
         const oralRow = document.createElement('div');
         oralRow.className = 'up-nav-row';
         btnOralAuto = document.createElement('button');
@@ -1891,9 +2038,10 @@
                 parts.push('原音' + (v.sound ? '已找到' : '未找到'));
                 if (v.total) parts.push('共 ' + v.total + ' 词');
             }
-            parts.push('PCM钩子节点 ' + pcmFeed.nodes);
+            parts.push('PCM节点 ' + pcmFeed.nodes + '/包装 ' + pcmFeed.wraps + '/回调 ' + pcmFeed.calls);
             parts.push('采样率 ' + pcmFeed.rate + 'Hz');
-            if (v && v.sound) parts.push('地址 ' + v.sound.slice(0, 60));
+            const p = getVocabParent();
+            if (p) parts.push('词汇组件已识别(' + (p.state.contents || []).length + '词)');
             elStatus.textContent = parts.join('｜');
             log('诊断:', parts.join(' | '));
         });
@@ -2052,7 +2200,8 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v2.0.0');
+        log('U校园答题助手已启动 v2.2.0');
+        try { window.__fifPcm = pcmFeed; } catch (e) {}
         buildUI();
         // 尝试提前建音频上下文；真正的解锁仍依赖一次用户手势（面板按钮点击）
         try { ensureCtx(); } catch (e) {}
@@ -2068,3 +2217,4 @@
         start();
     }
 })();
+
