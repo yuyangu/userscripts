@@ -9,6 +9,8 @@
 // @match        https://*.unipus.cn/*
 // @run-at       document-idle
 // @grant        none
+// @updateURL    https://cdn.jsdelivr.net/gh/yuyangu/userscripts@main/unipus-study-time-helper.user.js
+// @downloadURL  https://cdn.jsdelivr.net/gh/yuyangu/userscripts@main/unipus-study-time-helper.user.js
 // ==/UserScript==
 
 (function () {
