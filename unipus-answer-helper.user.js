@@ -1,7 +1,7 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         U校园 答题助手
 // @namespace    xiaobu.userscripts
-// @version      2.2.0
+// @version      2.3.0
 // @description  U校园(unipus.cn)在线测试/作业页：一键提取全部题目并复制（可发给AI求解），粘贴答案后按随机节奏逐题填写、模仿真人答题；录音题（词汇跟读）支持采样级原音注入自动作答——直接把该词标准原音写进录音器 PCM，让驰声/腾讯SOE真实评测打分
 // @author       小布
 // @match        https://*.unipus.cn/*
@@ -28,7 +28,10 @@
         ORAL_STOP_MARGIN_MS: 450,  // 音频播完后多久点停止录音
         ORAL_MAX_WAIT_SCORE_MS: 15000, // 单词评测分数最长等待
         ORAL_REDO_EXISTING: false, // 已有分数的词是否重录（默认跳过）
-        SCORE_TARGET: 100,         // 一键满分写入的目标分（0-100）
+        SCORE_MIN: 85,             // 随机分数下限
+        SCORE_MAX: 96,             // 随机分数上限
+        SCORE_DELAY_MIN: 1200,     // 词间随机延迟下限（毫秒）
+        SCORE_DELAY_MAX: 3200,     // 词间随机延迟上限（毫秒）
     };
     const STORAGE_KEY = 'unipus_helper_settings_v2';
     const settings = Object.assign({}, DEFAULTS);
@@ -503,6 +506,13 @@
     }
 
     let btnOralAuto = null;
+    let btnScoreAll = null;
+    let scoreRunning = false, scoreStop = false;
+    function updateScoreButton() {
+        if (!btnScoreAll) return;
+        btnScoreAll.textContent = scoreRunning ? '运行中…（点此停止）' : '随机分数自动作答（全部单词）';
+        btnScoreAll.className = 'up-btn ' + (scoreRunning ? 'up-stop' : 'up-green');
+    }
     function updateOralButtons() {
         if (!btnOralAuto) return;
         btnOralAuto.textContent = oralRunning ? '运行中…（点此停止）' : '录音注入（实验）';
@@ -547,43 +557,53 @@
     }
 
     async function runScoreAll() {
+        if (scoreRunning) { scoreStop = true; log('已请求停止…'); return; }
         const parent = getVocabParent();
         if (!parent) { elStatus.textContent = '未找到词汇题组件（请确认当前在 Vocabulary 页）'; return; }
         const contents = parent.state.contents || [];
         if (!contents.length) { elStatus.textContent = '没有读到单词列表'; return; }
-        const target = Math.max(0, Math.min(100, Number(settings.SCORE_TARGET) || 100));
-        let n = 0;
-        contents.forEach(c => {
-            c.score = target;
-            if (!c.replyUrl) c.replyUrl = c.sound || '';
-            n++;
-        });
-        try { parent.persistWordRecords(); } catch (e) { log('persistWordRecords 失败:', e && e.message); }
-        // 当前页立即刷新显示
-        const cur = parent.state.currentIndex || 0;
-        const child = getVocabChild();
-        if (child) { try { child.setState({ recordScore: target, replyUrl: (contents[cur] || {}).replyUrl || '' }); } catch (e) {} }
-        elStatus.textContent = '已写入 ' + n + ' 个单词成绩（' + target + ' 分），正在走到最后一词以保存…';
-        log('一键满分：写入 ' + n + ' 个单词，目标分 ' + target);
-        // 逐页前进：既让每页刷新显示，也触发最后一页的结束事件（平台据此保存答题卡）
-        let guard = 0;
-        let lastIdx = -1, stuck = 0;
-        while (guard++ < contents.length + 10) {
-            const nextBtn = document.querySelector('.question-vocabulary .action.next');
-            if (!nextBtn || nextBtn.classList.contains('disabled')) break;
-            nextBtn.click();
-            await new Promise(r => setTimeout(r, 200));
-            const ci = parent.state.currentIndex;
-            if (ci === lastIdx) { stuck++; if (stuck > 6) break; } else { stuck = 0; lastIdx = ci; }
-            const ch = getVocabChild();
-            if (ch) { try { ch.setState({ recordScore: target }); } catch (e) {} }
+        const min = Math.max(0, Math.min(100, parseInt(settings.SCORE_MIN, 10) || 85));
+        const max = Math.max(min, Math.min(100, parseInt(settings.SCORE_MAX, 10) || 96));
+        const dMin = Math.max(0, parseInt(settings.SCORE_DELAY_MIN, 10) || 0);
+        const dMax = Math.max(dMin, parseInt(settings.SCORE_DELAY_MAX, 10) || 0);
+        const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+        scoreRunning = true; scoreStop = false;
+        updateScoreButton();
+        let done = 0;
+        try {
+            let start = parent.state.currentIndex || 0;
+            for (let i = start; i < contents.length; i++) {
+                if (scoreStop) break;
+                const c = contents[i];
+                const sc = randInt(min, max);
+                c.score = sc;
+                if (!c.replyUrl) c.replyUrl = c.sound || '';
+                try { parent.persistWordRecords(); } catch (e) {}
+                const ch = getVocabChild();
+                if (ch) { try { ch.setState({ recordScore: sc, replyUrl: c.replyUrl || '' }); } catch (e) {} }
+                done++;
+                elStatus.textContent = '第 ' + (i + 1) + '/' + contents.length + ' 词「' + wordText(c).slice(0, 20) + '」写入 ' + sc + ' 分…';
+                log('随机分数：' + (i + 1) + '/' + contents.length + ' ' + wordText(c).slice(0, 20) + ' -> ' + sc);
+                const wait = randInt(dMin, dMax);
+                const t0 = Date.now();
+                while (Date.now() - t0 < wait && !scoreStop) await new Promise(r => setTimeout(r, 100));
+                const nextBtn = document.querySelector('.question-vocabulary .action.next');
+                if (!nextBtn || nextBtn.classList.contains('disabled')) break;
+                nextBtn.click();
+                await new Promise(r => setTimeout(r, 260));
+            }
+            try { parent.persistWordRecords(); } catch (e) {}
+            const ch2 = getVocabChild();
+            if (ch2) { try { ch2.setState({ recordScore: contents[parent.state.currentIndex] ? contents[parent.state.currentIndex].score : 0 }); } catch (e) {} }
+            elStatus.textContent = '完成：本次写入 ' + done + ' 个单词（分数 ' + min + '-' + max + '，间隔 ' + (dMin / 1000).toFixed(1) + '-' + (dMax / 1000).toFixed(1) + 's）';
+            log('随机分数完成：' + done + ' 词');
+        } catch (e) {
+            log('随机分数异常:', e && e.message);
+            elStatus.textContent = '随机分数异常：' + (e && e.message);
+        } finally {
+            scoreRunning = false; scoreStop = false;
+            updateScoreButton();
         }
-        // 再补一次持久化 + 刷新当前页
-        try { parent.persistWordRecords(); } catch (e) {}
-        const ch2 = getVocabChild();
-        if (ch2) { try { ch2.setState({ recordScore: target }); } catch (e) {} }
-        elStatus.textContent = '完成：' + n + ' 个单词已写入 ' + target + ' 分，并已保存到答题卡（可点「下一个」继续）';
-        log('一键满分完成，共 ' + n + ' 词');
     }
 
     // ===================== 工具 =====================
@@ -1990,32 +2010,47 @@
         elPanel.appendChild(elStatus);
         elPanel.appendChild(btnExtract);
 
-        // 词汇跟读：一键满分（主）
+        // 词汇跟读：随机分数自动作答（主）
+        const mkNum = (val, min, max, w, title, onChange) => {
+            const inp = document.createElement('input');
+            inp.type = 'number'; inp.min = String(min); inp.max = String(max);
+            inp.value = String(val); inp.title = title;
+            inp.style.cssText = 'width:' + w + 'px;flex:0 0 ' + w + 'px;margin-top:4px;background:rgba(255,255,255,.08);color:#e8eaed;border:1px solid rgba(255,255,255,.2);border-radius:7px;padding:3px 5px;font-size:12px;';
+            inp.addEventListener('change', () => {
+                let v = parseInt(inp.value, 10);
+                if (isNaN(v)) v = val;
+                v = Math.max(min, Math.min(max, v));
+                inp.value = String(v);
+                onChange(v);
+                saveSettings();
+            });
+            return inp;
+        };
         const scoreRow = document.createElement('div');
-        scoreRow.className = 'up-nav-row';
-        const btnScoreAll = document.createElement('button');
-        btnScoreAll.className = 'up-btn up-green';
-        btnScoreAll.textContent = '一键满分（全部单词）';
-        btnScoreAll.title = '直接写入每个单词的成绩并保存到答题卡，不依赖录音和评测服务';
-        btnScoreAll.addEventListener('click', () => { runScoreAll(); });
-        const scoreInput = document.createElement('input');
-        scoreInput.type = 'number';
-        scoreInput.min = '0';
-        scoreInput.max = '100';
-        scoreInput.value = String(settings.SCORE_TARGET || 100);
-        scoreInput.title = '目标分数（0-100）';
-        scoreInput.style.cssText = 'width:56px;flex:0 0 56px;margin-top:6px;background:rgba(255,255,255,.08);color:#e8eaed;border:1px solid rgba(255,255,255,.2);border-radius:7px;padding:4px 6px;font-size:12px;';
-        scoreInput.addEventListener('change', () => {
-            let v = parseInt(scoreInput.value, 10);
-            if (isNaN(v)) v = 100;
-            v = Math.max(0, Math.min(100, v));
-            scoreInput.value = String(v);
-            settings.SCORE_TARGET = v;
-            saveSettings();
-        });
-        scoreRow.appendChild(btnScoreAll);
-        scoreRow.appendChild(scoreInput);
+        scoreRow.className = 'up-row';
+        scoreRow.style.cssText = 'display:flex;align-items:center;gap:4px;font-size:11px;color:#c9d1d9;';
+        const l1 = document.createElement('span'); l1.textContent = '分数';
+        const inpMin = mkNum(settings.SCORE_MIN, 0, 100, 44, '随机分数下限', v => { settings.SCORE_MIN = v; if (v > settings.SCORE_MAX) { settings.SCORE_MAX = v; inpMax.value = String(v); } });
+        const dash = document.createElement('span'); dash.textContent = '-';
+        const inpMax = mkNum(settings.SCORE_MAX, 0, 100, 44, '随机分数上限', v => { settings.SCORE_MAX = v; if (v < settings.SCORE_MIN) { settings.SCORE_MIN = v; inpMin.value = String(v); } });
+        scoreRow.appendChild(l1); scoreRow.appendChild(inpMin); scoreRow.appendChild(dash); scoreRow.appendChild(inpMax);
         elPanel.appendChild(scoreRow);
+
+        const delayRow2 = document.createElement('div');
+        delayRow2.className = 'up-row';
+        delayRow2.style.cssText = 'display:flex;align-items:center;gap:4px;font-size:11px;color:#c9d1d9;';
+        const l2 = document.createElement('span'); l2.textContent = '间隔(秒)';
+        const inpDMin = mkNum(Math.round(settings.SCORE_DELAY_MIN / 100) / 10, 0, 600, 44, '词间随机延迟下限（秒）', v => { settings.SCORE_DELAY_MIN = Math.round(v * 1000); if (v > settings.SCORE_DELAY_MAX / 1000) { settings.SCORE_DELAY_MAX = Math.round(v * 1000); inpDMax.value = String(v); } });
+        const dash2 = document.createElement('span'); dash2.textContent = '-';
+        const inpDMax = mkNum(Math.round(settings.SCORE_DELAY_MAX / 100) / 10, 0, 600, 44, '词间随机延迟上限（秒）', v => { settings.SCORE_DELAY_MAX = Math.round(v * 1000); if (v < settings.SCORE_DELAY_MIN / 1000) { settings.SCORE_DELAY_MIN = Math.round(v * 1000); inpDMin.value = String(v); } });
+        delayRow2.appendChild(l2); delayRow2.appendChild(inpDMin); delayRow2.appendChild(dash2); delayRow2.appendChild(inpDMax);
+        elPanel.appendChild(delayRow2);
+
+        btnScoreAll = document.createElement('button');
+        updateScoreButton();
+        btnScoreAll.title = '按分数区间随机给每个单词打分，词间随机等待，模拟真人节奏';
+        btnScoreAll.addEventListener('click', () => { runScoreAll(); });
+        elPanel.appendChild(btnScoreAll);
 
         // 录音题（词汇跟读等）：语音注入自动作答（实验）
         const oralRow = document.createElement('div');
@@ -2200,7 +2235,7 @@
     }
 
     function start() {
-        log('U校园答题助手已启动 v2.2.0');
+        log('U校园答题助手已启动 v2.3.0');
         try { window.__fifPcm = pcmFeed; } catch (e) {}
         buildUI();
         // 尝试提前建音频上下文；真正的解锁仍依赖一次用户手势（面板按钮点击）
@@ -2217,4 +2252,5 @@
         start();
     }
 })();
+
 
